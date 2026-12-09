@@ -23,6 +23,7 @@ import argparse
 import copy
 import datetime as _datetime
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -41,18 +42,23 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 SCHEMA = "setup-workbench/2.0"
 MODES = ("apparatus", "route", "edit")
+# All default text/line colours meet WCAG 2.2's 4.5:1 normal-text
+# threshold on white.  Line style remains a redundant encoding.
 FLOW_SPEC = {
-    "material": {"color": "#37474f", "linestyle": "-", "label": "Material / 物料"},
-    "energy": {"color": "#e65100", "linestyle": "--", "label": "Energy / 能量"},
-    "info": {"color": "#1565c0", "linestyle": ":", "label": "Information / 信息"},
+    "material": {"color": "#263238", "linestyle": "-", "label": "Material / 物料"},
+    "energy": {"color": "#9a3400", "linestyle": "--", "label": "Energy / 能量"},
+    "info": {"color": "#0d47a1", "linestyle": ":", "label": "Information / 信息"},
 }
 STEP_LINK_SPEC = {
-    "sequence": {"color": "#455a64", "linestyle": "-", "label": "Sequence / 顺序"},
-    "branch": {"color": "#e65100", "linestyle": "-", "label": "Branch / 分支"},
+    "sequence": {"color": "#263238", "linestyle": "-", "label": "Sequence / 顺序"},
+    "branch": {"color": "#9a3400", "linestyle": "-", "label": "Branch / 分支"},
     "merge": {"color": "#6a1b9a", "linestyle": "-", "label": "Merge / 合流"},
-    "recycle": {"color": "#2e7d32", "linestyle": "--", "label": "Recycle / 回流"},
-    "waste": {"color": "#c62828", "linestyle": "--", "label": "Waste / 废弃"},
+    "recycle": {"color": "#1b5e20", "linestyle": "--", "label": "Recycle / 回流"},
+    "waste": {"color": "#b71c1c", "linestyle": "--", "label": "Waste / 废弃"},
 }
+RANK_DIRECTIONS = ("LR", "RL", "TB", "BT")
+SPLINE_MODES = ("spline", "polyline", "ortho", "curved", "true", "false")
+TEXT_COLOR = "#111827"
 DIRECTIONS = ("forward", "bidirectional")
 SAFE_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
@@ -103,6 +109,26 @@ def write_json(path: Path, value: Any) -> None:
 
 def norm_text(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def relative_luminance(color: str) -> float:
+    """WCAG sRGB relative luminance for a #RRGGBB colour."""
+    if not isinstance(color, str) or not HEX_COLOR.match(color):
+        raise ValueError("expected #RRGGBB colour, got %r" % color)
+    channels = [int(color[i:i + 2], 16) / 255.0 for i in (1, 3, 5)]
+    linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def contrast_ratio(foreground: str, background: str = "#ffffff") -> float:
+    a, b = relative_luminance(foreground), relative_luminance(background)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+def readable_text_color(background: str) -> str:
+    """Choose dark or white text deterministically, preferring dark on ties."""
+    candidates = (TEXT_COLOR, "#ffffff")
+    return max(candidates, key=lambda c: (round(contrast_ratio(c, background), 12), c == TEXT_COLOR))
 
 
 def source_refs(item: Dict[str, Any]) -> List[str]:
@@ -307,6 +333,7 @@ def build_scaffold(mode: str = "apparatus") -> Dict[str, Any]:
                      "quote": "<verbatim source text>", "page": "<PDF page, optional>",
                      "locator": {"lines": "<[start,end], optional>"}}],
         "layout": {"width": 12.0, "height": 7.5, "dpi": 300, "auto_expand": True,
+                   "rankdir": "LR", "splines": "ortho", "normalized": False,
                    "positions": {"<optional element id>": {"x": 2.0, "y": 3.0}}},
         "data_mappings": [{"id": "D1", "target": "<component/step/link id>",
                            "channel": "label|edge_label|node_color|stroke_width",
@@ -645,6 +672,15 @@ def validate_layout_decl(spec: Dict[str, Any]) -> List[str]:
             problems.append("%s must be positive numeric" % key)
     if isinstance(layout.get("dpi", 300), (int, float)) and not (72 <= layout.get("dpi", 300) <= 600):
         problems.append("dpi must be between 72 and 600")
+    for key, default in (("node_width", 2.05), ("node_height", 0.88)):
+        value = layout.get(key, default)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+            problems.append("%s must be positive finite numeric" % key)
+    rankdir = str(layout.get("rankdir", "LR")).upper()
+    if rankdir not in RANK_DIRECTIONS:
+        problems.append("rankdir must be one of LR/RL/TB/BT")
+    if str(layout.get("splines", "ortho")).lower() not in SPLINE_MODES:
+        problems.append("splines must be spline/polyline/ortho/curved/true/false")
     positions = layout.get("positions") or {}
     if not isinstance(positions, dict):
         problems.append("layout.positions must be an object")
@@ -710,21 +746,37 @@ def weighted_len(text: str) -> int:
 
 
 def wrap_text(text: str, limit: int = 28) -> str:
+    """Wrap whole whitespace-delimited words; split only overlong tokens/CJK runs."""
     text = str(text)
     if weighted_len(text) <= limit:
         return text
-    lines, current, width = [], "", 0
-    for ch in text:
-        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-        if current and width + w > limit:
-            lines.append(current); current, width = ch, w
-        else:
-            current += ch; width += w
-        if ch == "\n":
-            lines.append(current[:-1]); current, width = "", 0
-    if current:
-        lines.append(current)
-    return "\n".join(lines[:4])
+    lines: List[str] = []
+    for paragraph in text.split("\n"):
+        current = ""
+        for original_token in re.findall(r"\S+", paragraph):
+            token = original_token
+            candidate = (current + " " + token) if current else token
+            if current and weighted_len(candidate) <= limit:
+                current = candidate
+                continue
+            if current:
+                lines.append(current); current = ""
+            while weighted_len(token) > limit:
+                width, take = 0, 0
+                for ch in token:
+                    w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                    if take and width + w > limit:
+                        break
+                    width += w; take += 1
+                    if width >= limit:
+                        break
+                lines.append(token[:take]); token = token[take:]
+            current = token
+        if current:
+            lines.append(current)
+        elif not paragraph and not lines:
+            lines.append("")
+    return "\n".join(lines)
 
 
 def compute_ranks(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]], mode: str) -> Dict[str, int]:
@@ -764,6 +816,36 @@ def compute_ranks(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]], mode
     return ranks
 
 
+def order_rank_columns(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]],
+                       ranks: Dict[str, int]) -> Dict[int, List[str]]:
+    """Barycentric ordering reduces branch/merge crossings without changing topology."""
+    columns: Dict[int, List[str]] = {}
+    declaration_index = {n.get("id"): i for i, n in enumerate(nodes)}
+    for node in nodes:
+        columns.setdefault(ranks.get(node.get("id"), 0), []).append(node.get("id"))
+    forward = [e for e in edges if e.get("type") != "recycle" and e.get("role") != "recycle"]
+    neighbours: Dict[str, List[str]] = {n.get("id"): [] for n in nodes}
+    for edge in forward:
+        a, b = edge.get("from"), edge.get("to")
+        if a in neighbours and b in neighbours:
+            neighbours[a].append(b); neighbours[b].append(a)
+    for values in columns.values():
+        values.sort(key=lambda n: declaration_index.get(n, 0))
+    for sweep in range(8):
+        rank_values = sorted(columns, reverse=bool(sweep % 2))
+        for rank in rank_values:
+            ids = columns[rank]
+            if len(ids) < 2:
+                continue
+            positions = {nid: i for values in columns.values() for i, nid in enumerate(values)}
+            def key(nid: str) -> Tuple[float, int, str]:
+                adjacent = [positions[x] for x in neighbours.get(nid, []) if x in positions]
+                barycenter = sum(adjacent) / len(adjacent) if adjacent else positions.get(nid, 0)
+                return (barycenter, declaration_index.get(nid, 0), str(nid))
+            ids.sort(key=key)
+    return columns
+
+
 def auto_layout(spec: Dict[str, Any]) -> Dict[str, Any]:
     mode = spec["mode"]
     nodes = spec.get("components") if mode == "apparatus" else spec.get("steps")
@@ -772,38 +854,70 @@ def auto_layout(spec: Dict[str, Any]) -> Dict[str, Any]:
     edges = edges or []
     layout = copy.deepcopy(spec.get("layout") or {})
     width, height = float(layout.get("width", 12.0)), float(layout.get("height", 7.5))
+    rankdir = str(layout.get("rankdir", "LR")).upper()
     ranks = compute_ranks(nodes, edges, mode)
-    columns: Dict[int, List[str]] = {}
-    for node in nodes:
-        columns.setdefault(ranks.get(node.get("id"), 0), []).append(node.get("id"))
+    columns = order_rank_columns(nodes, edges, ranks)
     rank_count = max(columns) + 1 if columns else 1
     max_rows = max((len(x) for x in columns.values()), default=1)
-    if layout.get("auto_expand", True):
-        width = min(24.0, max(width, 2.8 * rank_count + 1.8))
-        height = min(20.0, max(height, 1.4 * max_rows + 2.2))
-    margin_x, margin_top, margin_bottom = 1.25, 1.15, 1.25
     node_w = float(layout.get("node_width", 2.05))
     node_h = float(layout.get("node_height", 0.88))
+    style = spec.get("style") or {}
+    wrap_limit = int(style.get("wrap_characters", 28))
+    max_lines = 1
+    for node in nodes:
+        main = str(node.get("label", node.get("id", "")))
+        if mode == "route":
+            main = "%s. %s" % (node.get("order"), main)
+        if style.get("show_source_tags", False) and source_refs(node):
+            main += " [" + ",".join(source_refs(node)) + "]"
+        count = len(wrap_text(main, wrap_limit).splitlines())
+        extra = data_label([d for d in data_for_target(spec, node.get("id")) if d.get("channel") == "label"])
+        if extra:
+            count += len(wrap_text(extra, wrap_limit).splitlines())
+        max_lines = max(max_lines, count)
+    node_h = max(node_h, 0.38 + 0.205 * max_lines)
+    horizontal = rankdir in ("LR", "RL")
+    if layout.get("auto_expand", True):
+        rank_span = (node_w + 1.15) if horizontal else (node_h + 1.25)
+        row_span = (node_h + 0.85) if horizontal else (node_w + 0.65)
+        primary = rank_span * max(0, rank_count - 1) + (node_w if horizontal else node_h) + 2.6
+        secondary = row_span * max_rows + 2.3
+        if horizontal:
+            width = min(30.0, max(width, primary)); height = min(24.0, max(height, secondary))
+        else:
+            height = min(30.0, max(height, primary)); width = min(30.0, max(width, secondary))
+    margin_x, margin_top, margin_bottom = 1.3, 1.25, 1.4
     positions: Dict[str, Tuple[float, float]] = {}
     for rank, ids in columns.items():
-        if rank_count == 1:
-            x = width / 2
+        if horizontal:
+            fraction = rank / (rank_count - 1) if rank_count > 1 else 0.5
+            if rankdir == "RL":
+                fraction = 1.0 - fraction
+            x = margin_x + (width - 2 * margin_x) * fraction
+            usable = height - margin_top - margin_bottom
+            for row, nid in enumerate(ids):
+                y = height - margin_top - usable * (row + 1) / (len(ids) + 1)
+                positions[nid] = (x, y)
         else:
-            x = margin_x + (width - 2 * margin_x) * rank / (rank_count - 1)
-        usable = height - margin_top - margin_bottom
-        for row, nid in enumerate(ids):
-            y = height - margin_top - usable * (row + 1) / (len(ids) + 1)
-            positions[nid] = (x, y)
+            fraction = rank / (rank_count - 1) if rank_count > 1 else 0.5
+            if rankdir == "TB":
+                fraction = 1.0 - fraction
+            y = margin_bottom + (height - margin_top - margin_bottom) * fraction
+            usable = width - 2 * margin_x
+            for row, nid in enumerate(ids):
+                x = margin_x + usable * (row + 1) / (len(ids) + 1)
+                positions[nid] = (x, y)
     explicit = layout.get("positions") or {}
     for nid, pos in explicit.items():
         if nid in positions:
             x, y = float(pos["x"]), float(pos["y"])
-            if pos.get("normalized"):
+            if layout.get("normalized") or pos.get("normalized"):
                 x, y = x * width, y * height
             positions[nid] = (x, y)
     return {"width": width, "height": height, "dpi": int(layout.get("dpi", 300)),
             "node_width": node_w, "node_height": node_h, "positions": positions,
-            "ranks": ranks, "columns": {str(k): v for k, v in columns.items()},
+            "ranks": ranks, "columns": {str(k): v for k, v in sorted(columns.items())},
+            "rankdir": rankdir, "splines": str(layout.get("splines", "ortho")).lower(),
             "layout": layout}
 
 
@@ -844,6 +958,400 @@ def port_geometry(layout: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Dic
                 key = "%s.%s" % (cid, port["id"])
                 result[key] = {"x": x, "y": y, "side": side, "component": cid, "port": port["id"]}
     return result
+
+
+def outward_vector(side: str) -> Tuple[int, int]:
+    return {"left": (-1, 0), "right": (1, 0), "top": (0, 1), "bottom": (0, -1)}.get(side, (1, 0))
+
+
+def simplify_polyline(points: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    result: List[Tuple[float, float]] = []
+    for point in points:
+        p = (round(float(point[0]), 6), round(float(point[1]), 6))
+        if result and math.hypot(p[0] - result[-1][0], p[1] - result[-1][1]) < 1e-7:
+            continue
+        if len(result) >= 2:
+            a, b = result[-2], result[-1]
+            if abs((b[0] - a[0]) * (p[1] - b[1]) - (b[1] - a[1]) * (p[0] - b[0])) < 1e-7:
+                result[-1] = p
+                continue
+        result.append(p)
+    return result
+
+
+def segment_box_hit(p: Tuple[float, float], q: Tuple[float, float],
+                    box: Tuple[float, float, float, float]) -> bool:
+    """Liang–Barsky test: True only for a positive-length box intersection."""
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    t0, t1 = 0.0, 1.0
+    for pp, qq in ((-dx, p[0] - box[0]), (dx, box[2] - p[0]),
+                   (-dy, p[1] - box[1]), (dy, box[3] - p[1])):
+        if abs(pp) < 1e-12:
+            if qq < 0:
+                return False
+            continue
+        ratio = qq / pp
+        if pp < 0:
+            t0 = max(t0, ratio)
+        else:
+            t1 = min(t1, ratio)
+        if t0 > t1:
+            return False
+    return t1 - max(t0, 0.0) > 1e-7
+
+
+def orientation(a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float]) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def on_segment(a: Tuple[float, float], b: Tuple[float, float], p: Tuple[float, float]) -> bool:
+    return (min(a[0], b[0]) - 1e-7 <= p[0] <= max(a[0], b[0]) + 1e-7 and
+            min(a[1], b[1]) - 1e-7 <= p[1] <= max(a[1], b[1]) + 1e-7)
+
+
+def segments_intersect(a: Tuple[float, float], b: Tuple[float, float],
+                       c: Tuple[float, float], d: Tuple[float, float]) -> bool:
+    o1, o2, o3, o4 = orientation(a, b, c), orientation(a, b, d), orientation(c, d, a), orientation(c, d, b)
+    eps = 1e-7
+    if ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and ((o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)):
+        return True
+    return ((abs(o1) <= eps and on_segment(a, b, c)) or (abs(o2) <= eps and on_segment(a, b, d)) or
+            (abs(o3) <= eps and on_segment(c, d, a)) or (abs(o4) <= eps and on_segment(c, d, b)))
+
+
+def polyline_segments(points: List[Tuple[float, float]]) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    return list(zip(points, points[1:]))
+
+
+def path_crossings(points: List[Tuple[float, float]],
+                   previous: List[List[Tuple[float, float]]]) -> Tuple[int, int]:
+    crossings, overlaps = 0, 0
+    for a, b in polyline_segments(points):
+        for other in previous:
+            for c, d in polyline_segments(other):
+                if not segments_intersect(a, b, c, d):
+                    continue
+                collinear = abs(orientation(a, b, c)) < 1e-7 and abs(orientation(a, b, d)) < 1e-7
+                if collinear:
+                    overlaps += 1
+                else:
+                    crossings += 1
+    return crossings, overlaps
+
+
+def orthogonal_route(p0: Tuple[float, float], p1: Tuple[float, float],
+                     start_side: str, end_side: str,
+                     boxes: Dict[str, Tuple[float, float, float, float]],
+                     source: str, target: str, width: float, height: float,
+                     previous: List[List[Tuple[float, float]]]) -> List[Tuple[float, float]]:
+    """Deterministic visibility-grid A* with bend/crossing/overlap costs.
+
+    Only non-incident nodes are hard obstacles. Named source/target ports remain
+    exact, and their first/last segments are constrained to the declared sides.
+    """
+    clearance = 0.12
+    # Adjacent-rank edges normally need only one dogleg. Accept it immediately
+    # when it clears every non-incident node and earlier routed edge.
+    simple: Optional[List[Tuple[float, float]]] = None
+    if start_side in ("left", "right") and end_side in ("left", "right"):
+        mid_x = (p0[0] + p1[0]) / 2
+        simple = simplify_polyline([p0, (mid_x, p0[1]), (mid_x, p1[1]), p1])
+    elif start_side in ("top", "bottom") and end_side in ("top", "bottom"):
+        mid_y = (p0[1] + p1[1]) / 2
+        simple = simplify_polyline([p0, (p0[0], mid_y), (p1[0], mid_y), p1])
+    if simple:
+        blocked = False
+        for nid, box in boxes.items():
+            if nid in (source, target):
+                continue
+            inflated = (box[0] - clearance, box[1] - clearance, box[2] + clearance, box[3] + clearance)
+            if any(segment_box_hit(a, b, inflated) for a, b in polyline_segments(simple)):
+                blocked = True; break
+        if not blocked and path_crossings(simple, previous) == (0, 0):
+            return simple
+    # Deterministic visibility-grid A* with bend/crossing/overlap costs.
+    xs = {round(v, 6) for v in (p0[0], p1[0], 0.25, width - 0.25)}
+    ys = {round(v, 6) for v in (p0[1], p1[1], 0.65, height - 0.75)}
+    obstacles: Dict[str, Tuple[float, float, float, float]] = {}
+    for nid, box in boxes.items():
+        inflated = (box[0] - clearance, box[1] - clearance, box[2] + clearance, box[3] + clearance)
+        xs.update((round(inflated[0] - 0.04, 6), round(inflated[2] + 0.04, 6)))
+        ys.update((round(inflated[1] - 0.04, 6), round(inflated[3] + 0.04, 6)))
+        if nid not in (source, target):
+            obstacles[nid] = inflated
+    # Mid-rank lanes give branches and merges direct, low-bend paths.
+    for nid, box in boxes.items():
+        if nid not in (source, target):
+            xs.add(round((box[0] + box[2]) / 2, 6)); ys.add(round((box[1] + box[3]) / 2, 6))
+    xvalues, yvalues = sorted(xs), sorted(ys)
+    vertices = [(x, y) for y in yvalues for x in xvalues]
+    vertex_set = set(vertices)
+    start = (round(p0[0], 6), round(p0[1], 6)); goal = (round(p1[0], 6), round(p1[1], 6))
+    initial_dir = outward_vector(start_side)
+    final_dir = tuple(-v for v in outward_vector(end_side))
+
+    def allowed(a: Tuple[float, float], b: Tuple[float, float]) -> bool:
+        return not any(segment_box_hit(a, b, box) for box in obstacles.values())
+
+    def step_cost(a: Tuple[float, float], b: Tuple[float, float], bend: bool) -> float:
+        length = math.hypot(b[0] - a[0], b[1] - a[1])
+        cross, overlap = path_crossings([a, b], previous)
+        return length + (0.32 if bend else 0.0) + 5.0 * cross + 8.0 * overlap
+
+    heap: List[Tuple[float, int, Tuple[float, float], Tuple[int, int]]] = []
+    serial = 0
+    distances: Dict[Tuple[Tuple[float, float], Tuple[int, int]], float] = {}
+    parent: Dict[Tuple[Tuple[float, float], Tuple[int, int]], Tuple[Tuple[float, float], Tuple[int, int]]] = {}
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        if (dx, dy) != initial_dir:
+            continue
+        candidates = [(x, start[1]) for x in xvalues] if dx else [(start[0], y) for y in yvalues]
+        for nxt in candidates:
+            if nxt == start or (nxt[0] - start[0]) * dx + (nxt[1] - start[1]) * dy <= 0:
+                continue
+            if allowed(start, nxt):
+                state = (nxt, (dx, dy)); cost = step_cost(start, nxt, False)
+                distances[state] = cost; heapq.heappush(heap, (cost, serial, nxt, (dx, dy))); serial += 1
+    final_state = None
+    while heap:
+        cost, _, point, direction = heapq.heappop(heap)
+        state = (point, direction)
+        if cost > distances.get(state, float("inf")) + 1e-9:
+            continue
+        dx, dy = direction
+        candidates = [(x, point[1]) for x in xvalues] if dx else [(point[0], y) for y in yvalues]
+        for nxt in candidates:
+            if nxt == point or nxt not in vertex_set:
+                continue
+            nd = (1 if nxt[0] > point[0] else -1 if nxt[0] < point[0] else 0,
+                  1 if nxt[1] > point[1] else -1 if nxt[1] < point[1] else 0)
+            if nd != direction:
+                continue
+            # Turn by expanding both horizontal and vertical neighbours below.
+            for turn in ((dx, dy), (-dy, dx), (dy, -dx)):
+                txs = xvalues if turn[0] else [point[0]]
+                tys = [point[1]] if turn[0] else yvalues
+                for tx in txs:
+                    for ty in tys:
+                        q = (tx, ty)
+                        if q == point:
+                            continue
+                        travel = (1 if q[0] > point[0] else -1 if q[0] < point[0] else 0,
+                                  1 if q[1] > point[1] else -1 if q[1] < point[1] else 0)
+                        if travel != turn or not allowed(point, q):
+                            continue
+                        new_cost = cost + step_cost(point, q, turn != direction)
+                        ns = (q, turn)
+                        if new_cost + 1e-9 < distances.get(ns, float("inf")):
+                            distances[ns] = new_cost; parent[ns] = state
+                            heapq.heappush(heap, (new_cost, serial, q, turn)); serial += 1
+            break
+        # Goal may be approached only from outside its declared target side.
+        if direction == final_dir:
+            travel = (goal[0] - point[0], goal[1] - point[1])
+            aligned = ((direction[0] and abs(travel[1]) < 1e-7 and travel[0] * direction[0] >= 0) or
+                       (direction[1] and abs(travel[0]) < 1e-7 and travel[1] * direction[1] >= 0))
+            if aligned and allowed(point, goal):
+                final_state = state
+                break
+    if final_state is None:
+        # Honest deterministic fallback; subsequent geometry checks report any hit.
+        mid = ((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2)
+        if start_side in ("left", "right"):
+            return simplify_polyline([p0, (mid[0], p0[1]), (mid[0], p1[1]), p1])
+        return simplify_polyline([p0, (p0[0], mid[1]), (p1[0], mid[1]), p1])
+    rev = [goal, final_state[0]]
+    state = final_state
+    while state in parent:
+        state = parent[state]; rev.append(state[0])
+    rev.append(start)
+    return simplify_polyline(list(reversed(rev)))
+
+
+def arc_points(p0: Tuple[float, float], p1: Tuple[float, float], rad: float,
+               samples: int = 32) -> List[Tuple[float, float]]:
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    control = ((p0[0] + p1[0]) / 2 + rad * dy, (p0[1] + p1[1]) / 2 - rad * dx)
+    points = []
+    for i in range(samples + 1):
+        t = i / samples
+        u = 1 - t
+        points.append((u * u * p0[0] + 2 * u * t * control[0] + t * t * p1[0],
+                       u * u * p0[1] + 2 * u * t * control[1] + t * t * p1[1]))
+    return points
+
+
+def route_mode_ports(spec: Dict[str, Any], geom: Dict[str, Any],
+                     edges: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Assign separated boundary attachment points to route edges."""
+    rankdir = geom["rankdir"]; horizontal = rankdir in ("LR", "RL")
+    attachments: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+    assignments: Dict[str, Tuple[str, str, str]] = {}
+    for edge in edges:
+        eid = edge.get("id"); a, b = edge.get("from"), edge.get("to")
+        back = edge.get("type") == "recycle" or edge.get("role") == "recycle"
+        if back:
+            if horizontal:
+                mean_y = sum(xy[1] for xy in geom["positions"].values()) / max(1, len(geom["positions"]))
+                side = "bottom" if geom["positions"].get(a, (0, 0))[1] <= mean_y else "top"
+                start_side, end_side = side, side
+            else:
+                mean_x = sum(xy[0] for xy in geom["positions"].values()) / max(1, len(geom["positions"]))
+                side = "left" if geom["positions"].get(a, (0, 0))[0] <= mean_x else "right"
+                start_side, end_side = side, side
+        elif horizontal:
+            forward = geom["positions"].get(b, (0, 0))[0] >= geom["positions"].get(a, (0, 0))[0]
+            start_side, end_side = ("right", "left") if forward else ("left", "right")
+        else:
+            forward = geom["positions"].get(b, (0, 0))[1] >= geom["positions"].get(a, (0, 0))[1]
+            start_side, end_side = ("top", "bottom") if forward else ("bottom", "top")
+        assignments[eid] = (start_side, end_side, "back" if back else "forward")
+        attachments.setdefault((a, start_side), []).append((eid, "from"))
+        attachments.setdefault((b, end_side), []).append((eid, "to"))
+    offsets: Dict[Tuple[str, str], float] = {}
+    for key, values in attachments.items():
+        nid, side = key
+        by_id = {e.get("id"): e for e in edges}
+        def attachment_key(value: Tuple[str, str]) -> Tuple[float, str]:
+            eid, endpoint = value; edge = by_id[eid]
+            other = edge.get("from") if endpoint == "to" else edge.get("to")
+            xy = geom["positions"].get(other, (0, 0))
+            coordinate = -xy[1] if side in ("left", "right") else xy[0]
+            return (coordinate, eid)
+        values.sort(key=attachment_key)
+        for i, value in enumerate(values, 1):
+            offsets[(value[0], value[1])] = i / (len(values) + 1)
+    result = {}
+    w, h = geom["node_width"], geom["node_height"]
+    for edge in edges:
+        eid = edge.get("id"); start_side, end_side, role = assignments[eid]
+        for endpoint, nid, side in (("from", edge.get("from"), start_side), ("to", edge.get("to"), end_side)):
+            if nid not in geom["positions"]:
+                continue
+            cx, cy = geom["positions"][nid]; fraction = offsets[(eid, endpoint)]
+            if side in ("left", "right"):
+                x = cx - w / 2 if side == "left" else cx + w / 2
+                y = cy + h / 2 - h * fraction
+            else:
+                x = cx - w / 2 + w * fraction
+                y = cy + h / 2 if side == "top" else cy - h / 2
+            result["%s.%s" % (eid, endpoint)] = {"x": x, "y": y, "side": side,
+                                                "component": nid, "route_edge": eid, "role": role}
+    return result
+
+
+def build_edge_routes(spec: Dict[str, Any], geom: Dict[str, Any],
+                      apparatus_ports: Dict[str, Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    mode = spec["mode"]; positions = geom["positions"]
+    edges = spec.get("links") if mode == "apparatus" else spec.get("step_links")
+    edges = edges or []
+    route_ports = route_mode_ports(spec, geom, edges) if mode == "route" else {}
+    w, h = geom["node_width"], geom["node_height"]
+    boxes = {nid: (xy[0] - w / 2, xy[1] - h / 2, xy[0] + w / 2, xy[1] + h / 2)
+             for nid, xy in positions.items()}
+    routes: List[Dict[str, Any]] = []; skipped: List[Dict[str, Any]] = []
+    previous: List[List[Tuple[float, float]]] = []
+    pair_counts: Dict[Tuple[str, str], int] = {}
+    back_count = 0
+    spline = geom.get("splines", "ortho")
+    if spline == "true":
+        spline = "spline"
+    elif spline == "false":
+        spline = "polyline"
+    for edge in edges:
+        eid = edge.get("id"); a, b = edge.get("from"), edge.get("to")
+        if a not in positions or b not in positions:
+            skipped.append({"id": eid, "reason": "unknown endpoint"}); continue
+        if mode == "apparatus":
+            start = apparatus_ports.get("%s.%s" % (a, edge.get("from_port")))
+            end = apparatus_ports.get("%s.%s" % (b, edge.get("to_port")))
+            if start is None or end is None:
+                skipped.append({"id": eid, "reason": "unknown named port"}); continue
+        else:
+            start = route_ports.get("%s.from" % eid); end = route_ports.get("%s.to" % eid)
+            if start is None or end is None:
+                skipped.append({"id": eid, "reason": "route boundary port unavailable"}); continue
+        p0, p1 = (start["x"], start["y"]), (end["x"], end["y"])
+        pair = (a, b); pair_counts[pair] = pair_counts.get(pair, 0) + 1
+        rankdir = geom["rankdir"]
+        if rankdir in ("LR", "RL"):
+            geometric_back = positions[b][0] < positions[a][0] if rankdir == "LR" else positions[b][0] > positions[a][0]
+        else:
+            geometric_back = positions[b][1] < positions[a][1] if rankdir == "BT" else positions[b][1] > positions[a][1]
+        back = edge.get("type") == "recycle" or edge.get("role") == "recycle" or geometric_back
+        rad = 0.0
+        if back:
+            rad = 0.28 + 0.06 * (pair_counts[pair] - 1)
+        elif pair_counts[pair] > 1:
+            rad = 0.08 * (pair_counts[pair] - 1)
+        if spline in ("spline", "curved"):
+            points = arc_points(p0, p1, rad)
+        elif spline == "polyline":
+            points = simplify_polyline([p0, p1])
+        else:
+            external_recycle = (back and start["side"] == end["side"] and
+                                start["side"] in ("top", "bottom", "left", "right"))
+            if external_recycle:
+                lane_offset = 0.45 + 0.22 * back_count; back_count += 1
+                side = start["side"]
+                if side == "top":
+                    lane = max(box[3] for box in boxes.values()) + lane_offset
+                    points = simplify_polyline([p0, (p0[0], lane), (p1[0], lane), p1])
+                elif side == "bottom":
+                    lane = min(box[1] for box in boxes.values()) - lane_offset
+                    points = simplify_polyline([p0, (p0[0], lane), (p1[0], lane), p1])
+                elif side == "left":
+                    lane = min(box[0] for box in boxes.values()) - lane_offset
+                    points = simplify_polyline([p0, (lane, p0[1]), (lane, p1[1]), p1])
+                else:
+                    lane = max(box[2] for box in boxes.values()) + lane_offset
+                    points = simplify_polyline([p0, (lane, p0[1]), (lane, p1[1]), p1])
+            else:
+                points = orthogonal_route(p0, p1, start["side"], end["side"], boxes, a, b,
+                                          geom["width"], geom["height"], previous)
+        previous.append(points)
+        segments = polyline_segments(points)
+        longest = max(segments, key=lambda pq: math.hypot(pq[1][0] - pq[0][0], pq[1][1] - pq[0][1])) if segments else (p0, p1)
+        label = ((longest[0][0] + longest[1][0]) / 2, (longest[0][1] + longest[1][1]) / 2)
+        if spline in ("spline", "curved") and back:
+            label = points[len(points) // 2]
+        routes.append({"edge": edge, "id": eid, "from": a, "to": b, "p0": p0, "p1": p1,
+                       "start_port": start, "end_port": end, "points": points, "label_point": label,
+                       "rad": rad, "spline": spline, "back": bool(back)})
+    return routes, skipped
+
+
+def route_geometry_findings(routes: List[Dict[str, Any]], geom: Dict[str, Any]) -> Dict[str, Any]:
+    """Report actual edge/node hits and crossings; crossings alone are warnings."""
+    w, h = geom["node_width"], geom["node_height"]
+    boxes = {nid: (xy[0] - w / 2, xy[1] - h / 2, xy[0] + w / 2, xy[1] + h / 2)
+             for nid, xy in geom["positions"].items()}
+    node_hits = []
+    for route in routes:
+        for nid, box in boxes.items():
+            if nid in (route["from"], route["to"]):
+                continue
+            if any(segment_box_hit(a, b, box) for a, b in polyline_segments(route["points"])):
+                node_hits.append({"edge": route["id"], "node": nid})
+    crossings = []
+    for i, first in enumerate(routes):
+        for second in routes[i + 1:]:
+            hit = False
+            for a, b in polyline_segments(first["points"]):
+                for c, d in polyline_segments(second["points"]):
+                    if segments_intersect(a, b, c, d):
+                        # Shared endpoints and their immediate stubs are intentional merges.
+                        shared = set((a, b)) & set((c, d))
+                        if shared and (first["from"] in (second["from"], second["to"]) or first["to"] in (second["from"], second["to"])):
+                            continue
+                        hit = True; break
+                if hit:
+                    break
+            if hit:
+                crossings.append([first["id"], second["id"]])
+    return {"edge_node_intersections": node_hits, "edge_crossings": crossings,
+            "crossing_severity": "warning", "node_intersection_severity": "warning",
+            "note": "Residual geometric findings are review diagnostics, not standalone completeness gates."}
 
 
 def choose_font(texts: Iterable[str], requested: Optional[str]) -> Dict[str, Any]:
@@ -957,8 +1465,11 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
     matplotlib.rcParams["svg.fonttype"] = "none"
     matplotlib.rcParams["pdf.fonttype"] = 42
     matplotlib.rcParams["ps.fonttype"] = 42
+    matplotlib.rcParams["svg.hashsalt"] = "setup-workbench-2.0"
+    matplotlib.rcParams["path.simplify"] = False
     import matplotlib.pyplot as plt
     from matplotlib.font_manager import FontProperties
+    from matplotlib.path import Path as MplPath
     from matplotlib.patches import Circle, FancyArrowPatch, FancyBboxPatch, Polygon
 
     mode = spec["mode"]
@@ -992,21 +1503,16 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
     w, h = geom["node_width"], geom["node_height"]
     ports = port_geometry(geom, spec) if mode == "apparatus" else {}
     report["port_positions"] = ports
-    # Edges first: nodes mask no meaningful geometry, and endpoints are exact named ports.
-    pair_counts: Dict[Tuple[str, str], int] = {}
-    for edge in edges:
-        eid = edge["id"]
-        a, b = edge.get("from"), edge.get("to")
-        if a not in positions or b not in positions:
-            report["skipped_edges"].append({"id": eid, "reason": "unknown endpoint"})
-            continue
+    # Route actual named ports before drawing nodes. Orthogonal A* avoids
+    # non-incident nodes and prices crossings/overlaps with earlier routes.
+    routes, skipped = build_edge_routes(spec, geom, ports)
+    report["skipped_edges"] = skipped
+    report["route_ports"] = {route["id"]: {"from": route["start_port"], "to": route["end_port"]} for route in routes}
+    report["edge_routes"] = []
+    contrast_records = []
+    for route in routes:
+        edge, eid = route["edge"], route["id"]
         if mode == "apparatus":
-            start = ports.get("%s.%s" % (a, edge.get("from_port")))
-            end = ports.get("%s.%s" % (b, edge.get("to_port")))
-            if start is None or end is None:
-                report["skipped_edges"].append({"id": eid, "reason": "unknown named port"})
-                continue
-            p0, p1 = (start["x"], start["y"]), (end["x"], end["y"])
             fs = FLOW_SPEC.get(edge.get("flow"))
             if fs is None:
                 report["skipped_edges"].append({"id": eid, "reason": "invalid flow"}); continue
@@ -1014,25 +1520,12 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
             if direction not in DIRECTIONS:
                 report["skipped_edges"].append({"id": eid, "reason": "invalid direction"}); continue
             arrowstyle = "<|-|>" if direction == "bidirectional" else "-|>"
-            color, linestyle, linewidth = fs["color"], fs["linestyle"], 1.6
         else:
             fs = STEP_LINK_SPEC.get(edge.get("type"))
             if fs is None:
                 report["skipped_edges"].append({"id": eid, "reason": "invalid edge type"}); continue
-            ax0, ay0 = positions[a]; bx0, by0 = positions[b]
-            dx, dy = bx0 - ax0, by0 - ay0
-            distance = math.hypot(dx, dy) or 1.0
-            # Boundary-to-boundary route edges, not center-to-center arrows.
-            p0 = (ax0 + w / 2 * dx / distance, ay0 + h / 2 * dy / distance)
-            p1 = (bx0 - w / 2 * dx / distance, by0 - h / 2 * dy / distance)
-            arrowstyle = "-|>"; color, linestyle, linewidth = fs["color"], fs["linestyle"], 1.6
-        pair = (a, b); pair_counts[pair] = pair_counts.get(pair, 0) + 1
-        is_back = edge.get("type") == "recycle" or edge.get("role") == "recycle" or positions[b][0] <= positions[a][0]
-        rad = 0.0
-        if is_back:
-            rad = 0.28 + 0.06 * (pair_counts[pair] - 1)
-        elif pair_counts[pair] > 1:
-            rad = 0.08 * (pair_counts[pair] - 1)
+            arrowstyle = "-|>"
+        color, linestyle, linewidth = fs["color"], fs["linestyle"], 1.8
         for data in data_for_target(spec, eid):
             if data.get("channel") == "stroke_width":
                 try:
@@ -1040,10 +1533,17 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
                     report["resolved_data_mappings"].append({"id": data["id"], "stroke_width": linewidth})
                 except Exception:
                     pass
-        arrow = FancyArrowPatch(p0, p1, arrowstyle=arrowstyle, mutation_scale=14,
-                                lw=linewidth, color=color, linestyle=linestyle,
-                                connectionstyle="arc3,rad=%s" % rad, shrinkA=1.5, shrinkB=1.5,
-                                zorder=1, gid="link--%s" % eid)
+        points = route["points"]
+        if route["spline"] in ("spline", "curved"):
+            arrow = FancyArrowPatch(route["p0"], route["p1"], arrowstyle=arrowstyle, mutation_scale=15,
+                                    lw=linewidth, color=color, linestyle=linestyle,
+                                    connectionstyle="arc3,rad=%s" % route["rad"], shrinkA=2, shrinkB=2,
+                                    zorder=1, gid="link--%s" % eid)
+        else:
+            path = MplPath(points, [MplPath.MOVETO] + [MplPath.LINETO] * (len(points) - 1))
+            arrow = FancyArrowPatch(path=path, arrowstyle=arrowstyle, mutation_scale=15,
+                                    lw=linewidth, color=color, linestyle=linestyle,
+                                    shrinkA=0, shrinkB=0, zorder=1, gid="link--%s" % eid)
         ax.add_patch(arrow)
         labels = []
         if edge.get("label"):
@@ -1051,15 +1551,26 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
         extra = data_label([d for d in data_for_target(spec, eid) if d.get("channel") == "edge_label"])
         if extra:
             labels.append(extra)
-        if style.get("show_source_tags", True) and source_refs(edge):
+        if style.get("show_source_tags", False) and source_refs(edge):
             labels.append("[" + ",".join(source_refs(edge)) + "]")
+        ratio = contrast_ratio(color, "#ffffff")
+        contrast_records.append({"id": "link-label--%s" % eid, "foreground": color,
+                                 "background": "#ffffff", "ratio": round(ratio, 3), "minimum": 4.5,
+                                 "pass": ratio >= 4.5})
         if labels:
-            mx, my = (p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2
-            if is_back:
-                my += 0.35 + 0.25 * abs(p1[0] - p0[0]) * rad
-            ax.text(mx, my + 0.10, "\n".join(labels), ha="center", va="bottom", fontsize=7.2,
+            mx, my = route["label_point"]
+            # Place the white-backed label beside the longest actual segment.
+            ax.text(mx, my + 0.12, "\n".join(labels), ha="center", va="bottom", fontsize=7.5,
                     fontproperties=fp, color=color, zorder=5, gid="link-label--%s" % eid,
-                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=0.7))
+                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.94, pad=1.0))
+        report["edge_routes"].append({"id": eid, "from": route["from"], "to": route["to"],
+                                      "from_port": edge.get("from_port") if mode == "apparatus" else "from",
+                                      "to_port": edge.get("to_port") if mode == "apparatus" else "to",
+                                      "start": route["p0"], "end": route["p1"], "spline": route["spline"],
+                                      "waypoints": route["points"], "label_point": route["label_point"]})
+    report["geometry"] = route_geometry_findings(routes, geom)
+    report["contrast"] = {"method": "WCAG 2.2 relative luminance; normal text minimum 4.5:1",
+                          "records": contrast_records}
 
     stage_colors = ["#e8eaf6", "#e0f2f1", "#fff3e0", "#f3e5f5", "#e8f5e9", "#eceff1"]
     stages = []
@@ -1084,18 +1595,26 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
         main = str(node.get("label", nid))
         if mode == "route":
             main = "%s. %s" % (node.get("order"), main)
-        if style.get("show_source_tags", True) and source_refs(node):
+        if style.get("show_source_tags", False) and source_refs(node):
             main += " [" + ",".join(source_refs(node)) + "]"
         label_lines = wrap_text(main, int(style.get("wrap_characters", 28)))
         extra = data_label([d for d in data_for_target(spec, nid) if d.get("channel") == "label"])
         if extra:
-            label_lines += "\n" + wrap_text(extra, 28)
+            label_lines += "\n" + wrap_text(extra, int(style.get("wrap_characters", 28)))
+        node_text_color = readable_text_color(face)
+        ratio = contrast_ratio(node_text_color, face)
+        report["contrast"]["records"].append({"id": "%s-label--%s" % (prefix, nid),
+                    "foreground": node_text_color, "background": face, "ratio": round(ratio, 3),
+                    "minimum": 4.5, "pass": ratio >= 4.5})
         ax.text(x, y + (0.07 if extra else 0), label_lines, ha="center", va="center",
-                fontsize=8.5, fontproperties=fp, color="#263238", zorder=4,
+                fontsize=9, fontproperties=fp, color=node_text_color, zorder=4,
                 gid="%s-label--%s" % (prefix, nid))
         if node.get("stage"):
-            ax.text(x, y + h / 2 + 0.09, str(node["stage"]), ha="center", va="bottom", fontsize=6.8,
-                    fontproperties=fp, color="#5e35b1", gid="%s--%s-stage" % (prefix, nid))
+            vertical_layout = geom["rankdir"] in ("TB", "BT")
+            stage_x = x - w / 2 if vertical_layout else x
+            stage_ha = "left" if vertical_layout else "center"
+            ax.text(stage_x, y + h / 2 + 0.11, str(node["stage"]), ha=stage_ha, va="bottom", fontsize=7.2,
+                    fontproperties=fp, color="#4a148c", gid="%s--%s-stage" % (prefix, nid))
         if mode == "apparatus":
             for port in normalise_ports(node):
                 pg = ports.get("%s.%s" % (nid, port.get("id")))
@@ -1112,8 +1631,8 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
                     tx, ty, ha, va = px, py - 0.08, "center", "top"
                 else:
                     tx, ty, ha, va = px, py + 0.08, "center", "bottom"
-                ax.text(tx, ty, str(port["id"]), ha=ha, va=va, fontsize=5.8, fontproperties=fp,
-                        color="#546e7a", zorder=6, gid="port--%s-%s-label" % (nid, port["id"]))
+                ax.text(tx, ty, str(port["id"]), ha=ha, va=va, fontsize=6.8, fontproperties=fp,
+                        color="#37474f", zorder=6, gid="port--%s-%s-label" % (nid, port["id"]))
 
     if mode == "route":
         milestone_counts: Dict[str, int] = {}
@@ -1130,10 +1649,10 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
                               gid="milestone--%s" % milestone["id"])
             ax.add_patch(diamond)
             label = str(milestone.get("label", ""))
-            if style.get("show_source_tags", True) and source_refs(milestone):
+            if style.get("show_source_tags", False) and source_refs(milestone):
                 label += " [" + ",".join(source_refs(milestone)) + "]"
             stack = milestone_counts.get(at, 0); milestone_counts[at] = stack + 1
-            ax.text(x, y - h / 2 - 0.12 - 0.24 * stack, wrap_text(label, 28), ha="center", va="top", fontsize=6.8,
+            ax.text(x, y - h / 2 - 0.12 - 0.24 * stack, wrap_text(label, 28), ha="center", va="top", fontsize=7.2,
                     fontproperties=fp, color="#6d4c00", gid="milestone--%s-label" % milestone["id"],
                     bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=0.5))
 
@@ -1142,15 +1661,15 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
     specs = FLOW_SPEC if mode == "apparatus" else STEP_LINK_SPEC
     if used:
         x0 = 0.45
-        ax.text(x0, 0.38, "Legend / 图例", fontsize=7.5, fontproperties=fp, fontweight="bold",
-                color="#37474f", gid="legend--heading")
+        ax.text(x0, 0.38, "Legend / 图例", fontsize=8, fontproperties=fp, fontweight="bold",
+                color="#263238", gid="legend--heading")
         x0 += 1.25
         for key in used:
             fs = specs[key]
             ax.plot([x0, x0 + 0.42], [0.38, 0.38], color=fs["color"], linestyle=fs["linestyle"], lw=1.6,
                     gid="legend--%s" % key)
-            ax.text(x0 + 0.50, 0.38, fs["label"], fontsize=6.8, fontproperties=fp, va="center",
-                    color="#37474f", gid="legend--%s-label" % key)
+            ax.text(x0 + 0.50, 0.38, fs["label"], fontsize=7.4, fontproperties=fp, va="center",
+                    color="#263238", gid="legend--%s-label" % key)
             x0 += 1.85
     if stages:
         ax.text(0.45, 0.13, "Stages / 阶段", fontsize=6.2, fontproperties=fp,
@@ -1164,15 +1683,30 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
                     va="center", color="#616161", gid="legend--stage-%d-label" % i)
             stage_x += 0.45 + 0.032 * weighted_len(str(stage))
 
+    # Complete the contrast inventory for title, ports, stages, milestones and
+    # legends. Node/edge labels already have explicit measured backgrounds.
+    covered_contrast = {r["id"] for r in report["contrast"]["records"]}
+    for text_artist in ax.texts:
+        gid = text_artist.get_gid() or "unlabelled"
+        color = str(text_artist.get_color())
+        if gid in covered_contrast or not HEX_COLOR.match(color):
+            continue
+        ratio = contrast_ratio(color, "#ffffff")
+        report["contrast"]["records"].append({"id": gid, "foreground": color,
+                    "background": "#ffffff", "ratio": round(ratio, 3),
+                    "minimum": 4.5, "pass": ratio >= 4.5})
+
     # Measure real text extents before export; logical node boxes alone cannot
     # reveal clipped titles, milestones, legends, or long labels.
     fig.canvas.draw()
     figure_box = fig.bbox
     text_overflow = []
     node_label_overflow = []
+    measured_texts = []
     for text_artist in ax.texts:
         box = text_artist.get_window_extent(renderer=fig.canvas.get_renderer())
         gid = text_artist.get_gid() or "unlabelled"
+        measured_texts.append((gid, box, text_artist.get_text()))
         if box.x0 < -1 or box.y0 < -1 or box.x1 > figure_box.x1 + 1 or box.y1 > figure_box.y1 + 1:
             text_overflow.append({"id": gid, "text": text_artist.get_text(),
                                   "bbox_px": [float(box.x0), float(box.y0), float(box.x1), float(box.y1)]})
@@ -1184,6 +1718,28 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
                 p1 = ax.transData.transform((nx + w / 2 - 0.06, ny + h / 2 - 0.04))
                 if box.x0 < p0[0] - 1 or box.x1 > p1[0] + 1 or box.y0 < p0[1] - 1 or box.y1 > p1[1] + 1:
                     node_label_overflow.append(nid)
+    text_overlaps = []
+    for i, (aid, aa, _) in enumerate(measured_texts):
+        for bid, bb, _ in measured_texts[i + 1:]:
+            # Multiline artists have one measured extent; distinct artists that
+            # overlap by >2 px in both dimensions need visual review.
+            ix = min(aa.x1, bb.x1) - max(aa.x0, bb.x0)
+            iy = min(aa.y1, bb.y1) - max(aa.y0, bb.y0)
+            if ix > 2 and iy > 2:
+                text_overlaps.append({"a": aid, "b": bid, "intersection_px": [round(ix, 2), round(iy, 2)]})
+    label_node_overlaps = []
+    for gid, box, _ in measured_texts:
+        if not (gid.startswith("link-label--") or gid.startswith("milestone--") and gid.endswith("-label")):
+            continue
+        for nid, (nx, ny) in positions.items():
+            p0 = ax.transData.transform((nx - w / 2, ny - h / 2))
+            p1 = ax.transData.transform((nx + w / 2, ny + h / 2))
+            ix = min(box.x1, p1[0]) - max(box.x0, p0[0])
+            iy = min(box.y1, p1[1]) - max(box.y0, p0[1])
+            if ix > 2 and iy > 2:
+                label_node_overlaps.append({"label": gid, "node": nid})
+    report["text_overlaps"] = text_overlaps
+    report["label_node_overlaps"] = label_node_overlaps
     report["text_overflow"] = text_overflow
     report["node_label_overflow"] = sorted(set(node_label_overflow))
 
@@ -1206,6 +1762,8 @@ def render_generated(spec: Dict[str, Any], out_prefix: Path) -> Dict[str, Any]:
                     layer_svg(target)
                 report["exports"][fmt] = {"attempted": True, "success": target.is_file() and target.stat().st_size > 0,
                                           "path": str(target), "seconds": round(time.monotonic() - started, 4)}
+                if report["exports"][fmt]["success"]:
+                    report["exports"][fmt]["sha256"] = sha256_file(target)
             except Exception as exc:
                 report["exports"][fmt] = {"attempted": True, "success": False, "path": str(target),
                                           "error": "%s: %s" % (type(exc).__name__, exc),
@@ -1425,8 +1983,12 @@ def export_edited_svg(svg_path: Path, out_prefix: Path, report: Dict[str, Any]) 
                 except Exception as exc:
                     attempts.append({"converter": name, "success": False, "error": "%s: %s" % (type(exc).__name__, exc)})
         report["exports"][fmt] = {"attempted": True, "success": success, "path": str(target), "attempts": attempts}
+        if success:
+            report["exports"][fmt]["sha256"] = sha256_file(target)
     report["exports"]["svg"] = {"attempted": False, "success": svg_path.is_file(), "path": str(svg_path),
                                 "reason": "edited source SVG, not a conversion"}
+    if svg_path.is_file():
+        report["exports"]["svg"]["sha256"] = sha256_file(svg_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1560,6 +2122,19 @@ def check_exports(prefix: Path, render_report: Dict[str, Any], work_dir: Path,
         "png": inspect_png(Path(str(prefix) + ".png"), canvas),
         "pdf": inspect_pdf(Path(str(prefix) + ".pdf"), work_dir),
     }
+    if not generated:
+        pdf = results["pdf"]
+        # A raster PDF has no font objects by construction. For an edited SVG,
+        # editable text is preserved in setup.svg; do not turn a valid, opened,
+        # nonblank raster PDF into partial merely because pdffonts returns no rows.
+        if (pdf.get("opens_with_pdfinfo") is True and pdf.get("pdf_preview_nonblank") is True and
+                pdf.get("fonts") == [] and pdf.get("all_fonts_embedded") is False):
+            pdf["all_fonts_embedded"] = None
+            pdf["font_requirement"] = "not applicable: raster PDF; editable SVG supplied separately"
+            pdf["raster_pdf_accepted"] = True
+            pdf["warning"] = "PDF is raster-only; editable SVG remains the text/vector source."
+            pdf["pass"] = True
+            results.setdefault("warnings", []).append(pdf["warning"])
     results["pass"] = all(results[k].get("pass") is True for k in ("svg", "png", "pdf"))
     if generated:
         results["editable_text_pass"] = results["svg"].get("editable_text_present") is True
@@ -1595,11 +2170,23 @@ def layout_validation(render_report: Dict[str, Any]) -> List[Dict[str, Any]]:
     skipped = render_report.get("skipped_edges") or []
     text_overflow = render_report.get("text_overflow") or []
     label_overflow = render_report.get("node_label_overflow") or []
+    geometry = render_report.get("geometry") or {}
+    edge_hits = geometry.get("edge_node_intersections") or []
+    crossings = geometry.get("edge_crossings") or []
+    contrast_records = (render_report.get("contrast") or {}).get("records") or []
+    low_contrast = [r for r in contrast_records if not r.get("pass")]
+    text_overlaps = render_report.get("text_overlaps") or []
+    label_node_overlaps = render_report.get("label_node_overlaps") or []
     return [
         check("canvas_bounds", not overflow, "all node boxes must lie inside declared canvas", overflow),
         check("node_overlap", not overlaps, "node boxes must not overlap", overlaps),
         check("text_bounds", not text_overflow, "measured text extents must stay inside the canvas", text_overflow),
         check("node_label_fit", not label_overflow, "measured node labels must fit their editable shapes", label_overflow),
+        check("text_overlap_review", not text_overlaps, "measured text overlaps require preview review but are not standalone completeness failures", text_overlaps, "warning"),
+        check("label_node_overlap_review", not label_node_overlaps, "edge/milestone labels overlapping nodes require preview review", label_node_overlaps, "warning"),
+        check("text_contrast", not low_contrast, "all measured text/background pairs meet WCAG 4.5:1", low_contrast),
+        check("edge_node_clearance", not edge_hits, "review residual routed-edge intersections with non-incident nodes", edge_hits, "warning"),
+        check("edge_crossing_review", not crossings, "residual edge crossings are visible review diagnostics, not completeness failures", crossings, "warning"),
         check("rendered_edge_completeness", not skipped, "invalid/unrendered edges are explicit failures", skipped),
     ]
 

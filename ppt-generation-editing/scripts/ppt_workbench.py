@@ -2,25 +2,24 @@
 """
 ppt_workbench.py — deterministic helpers for academic presentation generation AND editing.
 
-  scaffold -> deck.schema.json       (deck outline + visual binding schema)
-  build    deck.json -> deck.pptx    (new editable PPTX; real text + speaker notes)
-  inspect  deck.pptx -> manifest.json (slide order, shapes, notes, master/layout hashes)
+  case     --case case.json --task task.md --spec deck.json --out /app/output
+           [--edits edits.json] [--values values.json] [--review review.json]
+                                     (one-command build/edit -> map/diff -> PDF/PNG -> result)
+  scaffold -> deck.schema.json       (claim/evidence/visual/notes schema)
+  build    deck.json -> deck.pptx    (editable grid, real figures and speaker notes)
+  inspect  deck.pptx -> manifest.json (geometry, notes, images, source/template hashes)
   edit     base.pptx edits.json --out deck.pptx
-                                     (preserve master/layout; replace text, set notes,
-                                      insert actual PNG/JPEG figures)
+                                     (text/notes/images + duplicate/delete/reorder;
+                                      master/layout/theme remain byte-identical)
   diff     before after --out diff.json  (spec-vs-spec or pptx-vs-pptx per-slide diff)
-  render   deck.pptx -> deck.{pdf,png} (LibreOffice headless + pdftoppm previews)
-  validate deck.json -> validate.json (main line, evidence, visual binding, notes, limits)
-  map      deck.json -> mapping.json  (slide -> source evidence mapping)
+  render   deck.pptx -> deck.pdf + deck-N.png (LibreOffice + pdfinfo + pdftoppm)
+  layout   deck.pptx --render render.json --deck deck.json
+  validate deck.json --case case.json --strict
+  map      deck.json -> mapping.json  (slide claims -> sources, uncertainty and notes)
 
-No third-party Python dependency: PPTX is read/patched/written with zipfile + ElementTree.
-For an organizer-provided template or starting deck, `inspect` then `edit` the supplied deck;
-master, layouts and theme are hashed before/after and must remain byte-identical. `build` is
-only for cases without a supplied deck. The model supplies the paper main line, slide claims,
-visual bindings, evidence and notes; these helpers enforce structure, preservation and export.
-
-  scaffold/inspect/edit/diff/validate/map work without office tools; build needs only stdlib;
-  render needs `soffice` (LibreOffice) and `pdftoppm` for the preview.
+No third-party Python dependency. The model supplies scientific judgment from actual inputs;
+these helpers enforce traceability, source/template preservation, real export and honest status.
+A case without per-page PNG review or with unfilled output_contract fields remains partial.
 """
 
 from __future__ import annotations
@@ -28,25 +27,32 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import os
 import posixpath
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from xml.sax.saxutils import escape
 
-SCHEMA = "ppt-workbench/2.0"
+SCHEMA = "ppt-workbench/3.0"
 SECTIONS = ("title", "question", "method", "result", "conclusion", "limitation", "outline")
-EVIDENCE_TYPES = ("figure", "table", "section", "page", "equation", "data")
+EVIDENCE_TYPES = ("figure", "table", "section", "page", "equation", "data", "supplement")
 VISUAL_KINDS = ("original", "redraw", "schematic", "table")
+VERIFICATION_STATES = ("verified", "unverified", "missing")
 IMAGE_EXTS = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
 EMU_PER_INCH = 914400
 PRESENTATION_PART = "ppt/presentation.xml"
 PRESENTATION_RELS = "ppt/_rels/presentation.xml.rels"
+PLACEHOLDER_RE = re.compile(r"<[^>]+>|\b(?:TBD|TODO|PLACEHOLDER)\b|待补|待定", re.I)
+NUMBER_RE = re.compile(r"(?<![\w])[-+]?\d+(?:\.\d+)?(?:\s?(?:%|±|×|x|p|P|n|N|CI|h|min|s|ms|mg|g|kg|mM|µM|μM))?", re.I)
 
 EMU_W, EMU_H = 12192000, 6858000  # 16:9
 
@@ -179,12 +185,24 @@ def _sp(shape_id, name, x, y, cx, cy, paras, sz=1800, bold=False, ph=None):
 </p:sp>"""
 
 
-def _slide_xml(title, bullets, evidence):
-    paras = [{"t": title, "sz": 2800, "bold": True}] + [{"t": b, "sz": 1800} for b in bullets]
-    shapes = _sp(2, "Title", 838200, 365125, 10515600, 1325563, paras)
+def _slide_xml(title, bullets, evidence, section="", caption=""):
+    """A readable, editable grid: title, body, visual lane, caption, source footer."""
+    title_shape = _sp(2, "Title", 548640, 274320, 11099800, 822960,
+                      [{"t": title, "sz": 2800, "bold": True}], sz=2800, bold=True, ph="title")
+    has_visual = bool(caption)
+    body_w = 4389120 if has_visual else 11099800
+    body_paras = [{"t": "• " + str(b), "sz": 2000} for b in bullets]
+    if not body_paras:
+        body_paras = [{"t": "", "sz": 2000}]
+    shapes = title_shape + _sp(3, "Claim bullets", 640080, 1371600, body_w, 4480560,
+                               body_paras, sz=2000, ph="body")
+    if caption:
+        shapes += _sp(4, "Figure caption", 5486400, 5669280, 6217920, 731520,
+                      [{"t": caption, "sz": 1050}], sz=1050)
     if evidence:
-        ev = "Evidence: " + "; ".join(evidence)
-        shapes += _sp(3, "Evidence", 838200, 6000000, 10515600, 600000, [{"t": ev, "sz": 1100}], sz=1100)
+        ev = "Source: " + "; ".join(evidence)
+        shapes += _sp(5, "Source footer", 548640, 6441440, 11099800, 320040,
+                      [{"t": ev, "sz": 900}], sz=900)
     return f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="{NS_A}" xmlns:r="{NS_R}" xmlns:p="{NS_P}">
 <p:cSld><p:spTree>
@@ -223,12 +241,70 @@ def _notes_slide_rels(idx):
 </Relationships>"""
 
 
+def _image_pixels(path: Path) -> Tuple[int, int]:
+    """Read PNG/JPEG dimensions without Pillow; never guesses an aspect ratio."""
+    blob = path.read_bytes()
+    if blob.startswith(b"\x89PNG\r\n\x1a\n") and len(blob) >= 24:
+        return struct.unpack(">II", blob[16:24])
+    if blob.startswith(b"\xff\xd8"):
+        pos = 2
+        while pos + 9 < len(blob):
+            if blob[pos] != 0xFF:
+                pos += 1
+                continue
+            marker = blob[pos + 1]
+            pos += 2
+            if marker in (0xD8, 0xD9):
+                continue
+            if pos + 2 > len(blob):
+                break
+            length = int.from_bytes(blob[pos:pos + 2], "big")
+            if marker in set(range(0xC0, 0xC4)) | set(range(0xC5, 0xC8)) | set(range(0xC9, 0xCC)) | set(range(0xCD, 0xD0)):
+                if pos + 7 <= len(blob):
+                    return int.from_bytes(blob[pos + 5:pos + 7], "big"), int.from_bytes(blob[pos + 3:pos + 5], "big")
+            pos += length
+    raise ValueError(f"cannot read genuine PNG/JPEG dimensions: {path}")
+
+
+def _fit_box(pixels: Tuple[int, int], box: Tuple[float, float, float, float]) -> Dict[str, float]:
+    pw, ph = pixels
+    if pw <= 0 or ph <= 0:
+        raise ValueError("image has invalid pixel dimensions")
+    x, y, w, h = box
+    scale = min(w / pw, h / ph)
+    iw, ih = pw * scale, ph * scale
+    return {"left": round(x + (w - iw) / 2, 4), "top": round(y + (h - ih) / 2, 4),
+            "width": round(iw, 4), "height": round(ih, 4)}
+
+
+def _visual_operations(slides: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    operations = []
+    for number, slide in enumerate(slides, 1):
+        visuals = slide.get("visuals") or []
+        if len(visuals) > 2:
+            raise ValueError(f"slide {number}: new-deck grid supports at most two visuals; split the slide")
+        boxes = [(6.0, 1.45, 6.55, 4.55)] if len(visuals) == 1 else [
+            (6.0, 1.35, 6.55, 2.15), (6.0, 3.75, 6.55, 2.15)]
+        for visual, box in zip(visuals, boxes):
+            path = Path(str(visual.get("image", "")))
+            if not path.is_file() or path.suffix.lower().lstrip(".") not in IMAGE_EXTS:
+                raise ValueError(f"slide {number}: visual requires an existing PNG/JPEG: {path}")
+            geometry = visual.get("geometry") or _fit_box(_image_pixels(path), box)
+            operations.append({"op": "insert_image", "slide": number, "path": str(path),
+                               "source": visual.get("source", ""), "name": visual.get("ref") or path.name,
+                               **geometry})
+    return operations
+
+
 def write_pptx(deck: Dict[str, Any], out_path: str) -> Dict[str, Any]:
-    starting = (deck.get("constraints") or {}).get("starting_deck")
+    starting = (deck.get("constraints") or {}).get("starting_deck") or deck.get("starting_deck")
     if starting and str(starting).lower() not in ("null", "none", ""):
-        raise ValueError("a starting deck/template is supplied: use `inspect` then `edit` to preserve its master")
+        raise ValueError("a starting deck/template is supplied: use `case`/`inspect` then `edit`; never rebuild its theme")
     slides = deck.get("slides") or []
+    if not slides:
+        raise ValueError("deck has no slides")
     n = len(slides)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
         slide_override = "".join(
             f'<Override PartName="/ppt/slides/slide{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>\n'
@@ -238,13 +314,11 @@ def write_pptx(deck: Dict[str, Any], out_path: str) -> Dict[str, Any]:
             for i in range(1, n + 1))
         z.writestr("[Content_Types].xml", _CONTENT_TYPES.format(slides=slide_override, notes=notes_override))
         z.writestr("_rels/.rels", _RELS_ROOT)
-
         sldids = "".join(f'<p:sldId id="{255 + i}" r:id="rId{10 + i}"/>' for i in range(1, n + 1))
         z.writestr("ppt/presentation.xml", _PRESENTATION.format(a=NS_A, r=NS_R, p=NS_P, sldids=sldids, w=EMU_W, h=EMU_H))
         sliderels = "".join(f'<Relationship Id="rId{10 + i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide{i}.xml"/>'
                             for i in range(1, n + 1))
         z.writestr("ppt/_rels/presentation.xml.rels", _PRESENTATION_RELS.format(sliderels=sliderels))
-
         z.writestr("ppt/slideMasters/slideMaster1.xml", _SLIDE_MASTER.format(a=NS_A, r=NS_R, p=NS_P))
         z.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", _SLIDE_MASTER_RELS)
         z.writestr("ppt/slideLayouts/slideLayout1.xml", _SLIDE_LAYOUT.format(a=NS_A, r=NS_R, p=NS_P))
@@ -252,14 +326,19 @@ def write_pptx(deck: Dict[str, Any], out_path: str) -> Dict[str, Any]:
         z.writestr("ppt/notesMasters/notesMaster1.xml", _NOTES_MASTER.format(a=NS_A, r=NS_R, p=NS_P))
         z.writestr("ppt/notesMasters/_rels/notesMaster1.xml.rels", _NOTES_MASTER_RELS)
         z.writestr("ppt/theme/theme1.xml", _THEME.format(a=NS_A))
-
         for i, s in enumerate(slides, start=1):
-            ev = [f"{e.get('ref')} ({e.get('source')})" for e in s.get("evidence") or []]
-            z.writestr(f"ppt/slides/slide{i}.xml", _slide_xml(s.get("title", ""), s.get("bullets") or [], ev))
+            ev = [f"{e.get('ref')} {e.get('locator') or e.get('source')}" for e in s.get("evidence") or []]
+            caption = " | ".join(str(v.get("caption") or v.get("ref") or "") for v in s.get("visuals") or [])
+            z.writestr(f"ppt/slides/slide{i}.xml", _slide_xml(
+                s.get("title", ""), s.get("bullets") or [], ev, s.get("section", ""), caption))
             z.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", _slide_rels(i))
             z.writestr(f"ppt/notesSlides/notesSlide{i}.xml", _notes_slide_xml(s.get("speaker_notes") or ""))
             z.writestr(f"ppt/notesSlides/_rels/notesSlide{i}.xml.rels", _notes_slide_rels(i))
-    return {"schema_version": SCHEMA, "step": "build", "slides": n, "out": out_path}
+    operations = _visual_operations(slides)
+    if operations:
+        edit_pptx(out_path, {"operations": operations}, out_path)
+    return {"schema_version": SCHEMA, "step": "build", "slides": n,
+            "visuals_inserted": len(operations), "out": out_path}
 
 
 # --------------------------------------------------------------------------- #
@@ -316,16 +395,41 @@ def _slide_parts(data: Dict[str, bytes]) -> List[str]:
     return parts
 
 
+def _geometry(node: ET.Element) -> Optional[Dict[str, float]]:
+    xfrm = node.find(f".//{{{NS_A}}}xfrm")
+    if xfrm is None:
+        return None
+    off, ext = xfrm.find(f"{{{NS_A}}}off"), xfrm.find(f"{{{NS_A}}}ext")
+    if off is None or ext is None:
+        return None
+    try:
+        return {k: round(int(v) / EMU_PER_INCH, 4) for k, v in {
+            "left": off.get("x"), "top": off.get("y"),
+            "width": ext.get("cx"), "height": ext.get("cy")}.items()}
+    except (TypeError, ValueError):
+        return None
+
+
 def _shape_records(root: ET.Element) -> List[Dict[str, Any]]:
     records = []
     for shape in root.findall(f".//{{{NS_P}}}sp"):
         prop = shape.find(f".//{{{NS_P}}}cNvPr")
         ph = shape.find(f".//{{{NS_P}}}ph")
         texts = shape.findall(f".//{{{NS_A}}}t")
+        sizes = [int(r.get("sz")) / 100 for r in shape.findall(f".//{{{NS_A}}}rPr")
+                 if (r.get("sz") or "").isdigit()]
+        paragraphs = ["".join(t.text or "" for t in p.findall(f".//{{{NS_A}}}t"))
+                      for p in shape.findall(f".//{{{NS_A}}}p")]
+        body = shape.find(f".//{{{NS_A}}}bodyPr")
         records.append({"id": prop.get("id") if prop is not None else None,
                         "name": prop.get("name") if prop is not None else None,
                         "placeholder": ph.get("type", "body") if ph is not None else None,
-                        "text": "".join(t.text or "" for t in texts)})
+                        "text": "".join(t.text or "" for t in texts),
+                        "paragraphs": paragraphs, "geometry": _geometry(shape),
+                        "font_sizes_pt": sorted(set(sizes)),
+                        "autofit": bool(body is not None and (
+                            body.find(f"{{{NS_A}}}normAutofit") is not None or
+                            body.find(f"{{{NS_A}}}spAutoFit") is not None))})
     return records
 
 
@@ -360,9 +464,12 @@ def _picture_records(data: Dict[str, bytes], slide_part: str, root: ET.Element) 
         prop = pic.find(f".//{{{NS_P}}}cNvPr")
         blip = pic.find(f".//{{{NS_A}}}blip")
         rid = blip.get(f"{{{NS_R}}}embed", "") if blip is not None else ""
+        target = rels.get(rid, {}).get("target")
         records.append({"name": prop.get("name") if prop is not None else None,
                         "source": prop.get("descr") if prop is not None else None,
-                        "relationship": rid, "target": rels.get(rid, {}).get("target")})
+                        "relationship": rid, "target": target,
+                        "geometry": _geometry(pic),
+                        "sha256": hashlib.sha256(data[target]).hexdigest() if target in data else None})
     return records
 
 
@@ -374,7 +481,12 @@ def _inspect_bytes(data: Dict[str, bytes]) -> Dict[str, Any]:
         slides.append({"number": i, "part": part, "shapes": _shape_records(root),
                        "pictures": _picture_records(data, part, root),
                        "notes_part": np, "speaker_notes": _notes_text(data, np)})
+    pres = ET.fromstring(data[PRESENTATION_PART])
+    size = pres.find(f"{{{NS_P}}}sldSz")
+    width = int(size.get("cx", EMU_W)) / EMU_PER_INCH if size is not None else EMU_W / EMU_PER_INCH
+    height = int(size.get("cy", EMU_H)) / EMU_PER_INCH if size is not None else EMU_H / EMU_PER_INCH
     return {"schema_version": SCHEMA, "step": "inspect", "slide_count": len(slides),
+            "slide_size_inches": {"width": round(width, 4), "height": round(height, 4)},
             "slides": slides, "template_hashes": _template_hashes(data),
             "package_part_count": len(data)}
 
@@ -382,7 +494,10 @@ def _inspect_bytes(data: Dict[str, bytes]) -> Dict[str, Any]:
 def inspect_pptx(path: str) -> Dict[str, Any]:
     with zipfile.ZipFile(path) as z:
         data = {name: z.read(name) for name in z.namelist() if not name.endswith("/")}
-    return _inspect_bytes(data)
+    result = _inspect_bytes(data)
+    result["file"] = str(Path(path).resolve())
+    result["sha256"] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return result
 
 
 def _add_rel(data: Dict[str, bytes], part: str, rel_type: str, target: str) -> str:
@@ -590,6 +705,72 @@ def _insert_image(data: Dict[str, bytes], slide_part: str, op: Dict[str, Any]) -
     return media
 
 
+def _duplicate_slide(data: Dict[str, bytes], number: int, position: Optional[int]) -> str:
+    parts = _slide_parts(data)
+    source = parts[number - 1]
+    new_number = _next_part_number(list(data), "slide", ".xml")
+    new_part = f"ppt/slides/slide{new_number}.xml"
+    data[new_part] = data[source]
+    source_rels = _rels_name(source)
+    if source_rels in data:
+        rels = ET.fromstring(data[source_rels])
+        # A notes part points back to exactly one slide; create fresh notes via set_notes instead.
+        for rel in list(rels):
+            if rel.get("Type", "").endswith("/notesSlide"):
+                rels.remove(rel)
+        data[_rels_name(new_part)] = _xml_bytes(rels)
+    _ensure_content_override(data, new_part,
+        "application/vnd.openxmlformats-officedocument.presentationml.slide+xml")
+    rid = _add_rel(data, PRESENTATION_PART,
+                   "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide", new_part)
+    pres = ET.fromstring(data[PRESENTATION_PART])
+    lst = pres.find(f"{{{NS_P}}}sldIdLst")
+    if lst is None:
+        raise ValueError("presentation has no slide id list")
+    ids = [int(x.get("id")) for x in lst if (x.get("id") or "").isdigit()]
+    node = ET.Element(f"{{{NS_P}}}sldId", {"id": str(max(ids or [255]) + 1), f"{{{NS_R}}}id": rid})
+    insert_at = (position - 1) if position is not None else number
+    if insert_at < 0 or insert_at > len(lst):
+        raise IndexError("duplicate position outside slide list")
+    lst.insert(insert_at, node)
+    data[PRESENTATION_PART] = _xml_bytes(pres)
+    return new_part
+
+
+def _delete_slide(data: Dict[str, bytes], number: int) -> str:
+    parts = _slide_parts(data)
+    if len(parts) == 1:
+        raise ValueError("cannot delete the only slide")
+    part = parts[number - 1]
+    pres = ET.fromstring(data[PRESENTATION_PART])
+    lst = pres.find(f"{{{NS_P}}}sldIdLst")
+    node = list(lst)[number - 1] if lst is not None else None
+    if node is None:
+        raise ValueError("slide id not found")
+    rid = node.get(f"{{{NS_R}}}id")
+    lst.remove(node)
+    data[PRESENTATION_PART] = _xml_bytes(pres)
+    rels = ET.fromstring(data[PRESENTATION_RELS])
+    for rel in list(rels):
+        if rel.get("Id") == rid:
+            rels.remove(rel)
+    data[PRESENTATION_RELS] = _xml_bytes(rels)
+    # Keep the now-unreferenced part: removing transitive media could damage other slides.
+    return part
+
+
+def _move_slide(data: Dict[str, bytes], number: int, position: int) -> None:
+    pres = ET.fromstring(data[PRESENTATION_PART])
+    lst = pres.find(f"{{{NS_P}}}sldIdLst")
+    if lst is None or not 1 <= position <= len(lst):
+        raise IndexError("move position outside slide list")
+    nodes = list(lst)
+    node = nodes[number - 1]
+    lst.remove(node)
+    lst.insert(position - 1, node)
+    data[PRESENTATION_PART] = _xml_bytes(pres)
+
+
 def edit_pptx(base_path: str, edits: Dict[str, Any], out_path: str) -> Dict[str, Any]:
     with zipfile.ZipFile(base_path) as z:
         data = {name: z.read(name) for name in z.namelist() if not name.endswith("/")}
@@ -598,9 +779,14 @@ def edit_pptx(base_path: str, edits: Dict[str, Any], out_path: str) -> Dict[str,
     mismatch = [k for k, v in expected.items() if before_hashes.get(k) != v]
     if mismatch:
         raise ValueError(f"template version mismatch: {mismatch[:5]}")
-    slide_parts = _slide_parts(data)
+    expected_sha = edits.get("expected_sha256")
+    actual_sha = hashlib.sha256(Path(base_path).read_bytes()).hexdigest()
+    if expected_sha and expected_sha != actual_sha:
+        raise ValueError(f"starting deck version mismatch: expected {expected_sha}, actual {actual_sha}")
+    original_slide_count = len(_slide_parts(data))
     changes = []
     for op in edits.get("operations") or []:
+        slide_parts = _slide_parts(data)
         number = int(op.get("slide", 0))
         if number < 1 or number > len(slide_parts):
             raise IndexError(f"slide {number} outside 1..{len(slide_parts)}")
@@ -621,19 +807,44 @@ def edit_pptx(base_path: str, edits: Dict[str, Any], out_path: str) -> Dict[str,
                 raise ValueError(f"slide {number}: expected one text match, found {len(hits)}")
             data[part] = _xml_bytes(root)
             changes.append({"op": kind, "slide": number, "old": op.get("old"), "new": op.get("new")})
+        elif kind == "set_text":
+            wanted = op.get("shape")
+            if wanted is None:
+                raise ValueError("set_text requires a shape name or id; use replace_text for ambiguous slots")
+            root = ET.fromstring(data[part])
+            shapes = [s for s in root.findall(f".//{{{NS_P}}}sp") if any(
+                p.get("id") == str(wanted) or p.get("name") == wanted
+                for p in s.findall(f".//{{{NS_P}}}cNvPr"))]
+            if len(shapes) != 1:
+                raise ValueError(f"slide {number}: set_text expected one shape, found {len(shapes)}")
+            _set_all_text(shapes[0], str(op.get("text", "")))
+            data[part] = _xml_bytes(root)
+            changes.append({"op": kind, "slide": number, "shape": wanted, "text": op.get("text", "")})
         elif kind == "set_notes":
             notes = _set_notes(data, part, op.get("text", ""))
             changes.append({"op": kind, "slide": number, "part": notes})
         elif kind == "insert_image":
             media = _insert_image(data, part, op)
             changes.append({"op": kind, "slide": number, "media": media, "source": op.get("source")})
+        elif kind == "duplicate_slide":
+            new_part = _duplicate_slide(data, number, op.get("position"))
+            changes.append({"op": kind, "slide": number, "position": op.get("position"), "part": new_part})
+        elif kind == "delete_slide":
+            removed = _delete_slide(data, number)
+            changes.append({"op": kind, "slide": number, "part": removed})
+        elif kind == "move_slide":
+            position = int(op.get("position", 0))
+            _move_slide(data, number, position)
+            changes.append({"op": kind, "slide": number, "position": position})
         else:
             raise ValueError(f"unsupported edit operation {kind}")
     after_hashes = _template_hashes(data)
     if before_hashes != after_hashes:
         raise AssertionError("master/layout/theme changed during local edit")
-    if len(_slide_parts(data)) != len(slide_parts):
-        raise AssertionError("local edit changed slide count")
+    final_slide_count = len(_slide_parts(data))
+    expected_count = edits.get("expected_slide_count")
+    if expected_count is not None and final_slide_count != int(expected_count):
+        raise AssertionError(f"slide count {final_slide_count} does not match expected {expected_count}")
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
         for name, blob in data.items():
@@ -643,7 +854,8 @@ def edit_pptx(base_path: str, edits: Dict[str, Any], out_path: str) -> Dict[str,
         if bad:
             raise ValueError(f"corrupt output part {bad}")
     return {"schema_version": SCHEMA, "step": "edit", "out": out_path,
-            "slide_count": len(slide_parts), "template_preserved": True,
+            "base_sha256": actual_sha, "slides_before": original_slide_count,
+            "slide_count": final_slide_count, "template_preserved": True,
             "template_hashes": after_hashes, "changes": changes}
 
 
@@ -689,190 +901,761 @@ def diff_decks(before_path: str, after_path: str) -> Dict[str, Any]:
 # scaffold / validate / map
 # --------------------------------------------------------------------------- #
 
+def _deck_root(deck: Dict[str, Any]) -> Dict[str, Any]:
+    return deck.get("deck") if isinstance(deck.get("deck"), dict) else deck
+
+
 def build_scaffold() -> Dict[str, Any]:
     return {
         "schema_version": SCHEMA, "step": "scaffold",
         "deck": {
-            "title": "<presentation title>",
-            "version": "v1",
-            "paper": {"title": "<paper title>", "source": "<file>"},
-            "constraints": {"audience": "<audience>", "duration_min": "<int>", "max_slides": "<int>",
-                            "starting_deck": "<provided pptx or null>", "language": "<zh|en>"},
+            "title": "<presentation title>", "version": "v1",
+            "paper": {"title": "<paper title>", "source": "<actual input file>"},
+            "constraints": {"audience": "<audience>", "duration_min": 10, "slide_count": 6,
+                            "max_slides": 6, "starting_deck": None, "language": "zh|en"},
             "slides": [{
-                "id": "<unique>", "section": "title|outline|question|method|result|conclusion|limitation",
-                "title": "<one claim per slide>",
-                "bullets": ["<supporting point>"],
-                "evidence": [{"type": "figure|table|section|page|equation|data", "ref": "<Fig 3A>", "source": "<paper page/para>"}],
-                "visuals": [{"kind": "original|redraw|schematic|table", "ref": "<Fig 3A>",
-                             "source": "<paper page/figure>", "data_source": "<required for redraw>",
-                             "image": "<actual rendered PNG/JPEG at runtime>", "caption": "<verbatim caption>",
-                             "unit": "<verbatim unit or null>"}],
-                "speaker_notes": "<transition + emphasis + backup evidence, not a repeat of bullets>",
+                "id": "s1", "section": "title|outline|question|method|result|conclusion|limitation",
+                "title": "<one source-grounded claim>",
+                "bullets": ["<short supporting point; retain exact numbers and units>"],
+                "claims": [{"text": "<title/bullet requiring support>", "kind": "quantitative|factual|method|interpretation",
+                            "evidence_ids": ["s1e1"]}],
+                "evidence": [{"id": "s1e1", "type": "figure|table|section|page|equation|data|supplement",
+                              "ref": "Fig 3A", "source": "<actual file>", "locator": "PDF page 8, panel A",
+                              "quote": "<short verbatim supporting text/caption when available>",
+                              "verification": "verified|unverified|missing", "supports": "claim supported"}],
+                "visuals": [{"kind": "original|redraw|schematic|table", "ref": "Fig 3A",
+                             "source": "<actual file>", "locator": "PDF page 8, panel A",
+                             "data_source": "<required for redraw>", "data_mapping": "<columns/rows used for redraw>",
+                             "image": "/app/work/fig3a.png", "caption": "<verbatim or clearly labelled adapted caption>",
+                             "unit": "<verbatim unit or null>", "geometry": None}],
+                "speaker_notes": "<transition + emphasis + caveats + backup locator; not page repetition>",
+                "uncertainty": ["<specific unresolved item or empty list>"],
             }],
-            "changes": [{"version": "v2", "slide": "<id>", "reason": "<instruction/source>",
+            "uncertainty": ["<deck-level limitation or empty list>"],
+            "changes": [{"version": "v2", "slide": "s1", "reason": "<instruction/source>",
                          "before": "<old>", "after": "<new>"}],
         },
         "edit_operations": [
-            {"op": "replace_text", "slide": 1, "shape": "<optional shape name/id>", "old": "<verbatim>", "new": "<new>"},
-            {"op": "set_notes", "slide": 1, "text": "<new speaker notes>"},
-            {"op": "insert_image", "slide": 2, "path": "/app/work/fig3.png", "source": "paper Fig 3A p8",
-             "left": 1.0, "top": 1.5, "width": 5.0, "height": 3.0}
+            {"op": "set_text", "slide": 1, "shape": "Title 1", "text": "<new title>"},
+            {"op": "replace_text", "slide": 1, "shape": "<optional>", "old": "<verbatim>", "new": "<new>"},
+            {"op": "set_notes", "slide": 1, "text": "<independent notes with evidence locator>"},
+            {"op": "duplicate_slide", "slide": 2, "position": 3},
+            {"op": "move_slide", "slide": 3, "position": 2},
+            {"op": "delete_slide", "slide": 6},
+            {"op": "insert_image", "slide": 2, "path": "/app/work/fig3.png", "source": "paper.pdf p8 Fig 3A",
+             "left": 6.0, "top": 1.5, "width": 6.0, "height": 3.5}
         ],
         "rules": [
-            "main line matches the paper's contribution (not paragraph-by-paragraph copying)",
-            "one claim per slide; bullets are short supporting phrases",
-            "every slide carries figure/table/section/data evidence; numbers and units copied verbatim",
-            "original figures are cited, redraws bind to data, schematics are never presented as measured data",
-            "speaker notes add transition/emphasis/backup, never just repeat the slide text",
-            "when a starting deck/template exists, inspect then locally edit it; never rebuild or alter its master",
-            "record per-slide diffs and keep rendered PDF/PNG previews for each delivered version",
+            "read the actual PDF/materials; labels and filenames are not evidence",
+            "one claim per slide; explicit claims link to evidence_ids; exact numbers/units/caption numbering",
+            "every evidence record has source + locator + verification; missing/unverified means partial",
+            "original figures use real rendered crops; redraws bind data_source and data_mapping; schematics are labelled",
+            "speaker notes add transitions, caveats and backup evidence instead of repeating visible text",
+            "with a supplied deck/template, edit that package; structural operations must be explicit",
+            "case writes partial result.json early; only real PDF/PNG plus per-page visual review permits success",
         ],
     }
 
 
 def build_map(deck: Dict[str, Any]) -> Dict[str, Any]:
-    return {"schema_version": SCHEMA, "step": "map", "version": deck.get("version"), "slides": [
-        {"id": s.get("id"), "title": s.get("title"), "section": s.get("section"),
-         "evidence": s.get("evidence") or [], "visuals": s.get("visuals") or []}
-        for s in deck.get("slides") or []]}
+    deck = _deck_root(deck)
+    rows = []
+    for index, slide in enumerate(deck.get("slides") or [], 1):
+        evidence = slide.get("evidence") or []
+        ids = [e.get("id") or f"s{index}e{j}" for j, e in enumerate(evidence, 1)]
+        claims = slide.get("claims") or ([{"text": slide.get("title", ""), "kind": "factual", "evidence_ids": ids}] +
+               [{"text": b, "kind": "factual", "evidence_ids": ids} for b in slide.get("bullets") or []])
+        visuals = []
+        for visual in slide.get("visuals") or []:
+            item = dict(visual)
+            path = Path(str(item.get("image", "")))
+            item["image_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            visuals.append(item)
+        rows.append({"slide": index, "id": slide.get("id"), "title": slide.get("title"),
+                     "section": slide.get("section"), "claims": claims, "evidence": evidence,
+                     "visuals": visuals, "speaker_notes": slide.get("speaker_notes", ""),
+                     "uncertainty": slide.get("uncertainty") or []})
+    return {"schema_version": SCHEMA, "step": "map", "version": deck.get("version"),
+            "paper": deck.get("paper") or {}, "slides": rows,
+            "uncertainty": deck.get("uncertainty") or []}
 
 
-def build_validate(deck: Dict[str, Any]) -> Dict[str, Any]:
+def _deep_key_values(obj: Any, keys: Iterable[str]) -> List[Any]:
+    wanted = set(keys)
+    found = []
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in wanted:
+                found.append(value)
+            found.extend(_deep_key_values(value, wanted))
+    elif isinstance(obj, list):
+        for value in obj:
+            found.extend(_deep_key_values(value, wanted))
+    return found
+
+
+def _normal_text(text: Any) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff]+", "", str(text or "")).lower()
+
+
+def build_validate(deck: Dict[str, Any], case: Optional[Dict[str, Any]] = None,
+                   strict: bool = False) -> Dict[str, Any]:
+    deck = _deck_root(deck)
     checks: List[Dict[str, Any]] = []
     slides = deck.get("slides") or []
+    add = lambda name, ok, detail, missing=None: checks.append(
+        {"name": name, "pass": bool(ok), "detail": detail, "missing": (missing or [])[:30]})
     sections = [s.get("section") for s in slides]
     core = [x for x in ("question", "method", "result", "conclusion") if x not in sections]
-    checks.append({"name": "narrative_coverage", "pass": not core,
-                   "detail": f"{len(slides)} slides; sections {sorted({str(x) for x in sections})}", "missing": core})
-    max_slides = (deck.get("constraints") or {}).get("max_slides")
-    over = len(slides) > max_slides if isinstance(max_slides, int) and max_slides > 0 else False
-    checks.append({"name": "slide_count", "pass": not over,
-                   "detail": f"{len(slides)} slides vs max {max_slides}"})
-    bad_ev = []
-    for s in slides:
-        evidence = s.get("evidence") or []
+    add("narrative_coverage", not core, f"{len(slides)} slides; sections {sorted({str(x) for x in sections})}", core)
+    ids = [s.get("id") for s in slides]
+    duplicate_ids = sorted({str(x) for x in ids if not x or ids.count(x) > 1})
+    add("slide_ids", not duplicate_ids, "slide ids must be present and unique", duplicate_ids)
+    constraints = deck.get("constraints") or {}
+    exact = constraints.get("slide_count", constraints.get("exact_slides"))
+    if exact is None and case:
+        values = _deep_key_values(case, ("slide_count", "exact_slides", "required_slides"))
+        exact = next((v for v in values if isinstance(v, int) and v > 0), None)
+    maximum = constraints.get("max_slides")
+    if maximum is None and case:
+        values = _deep_key_values(case, ("max_slides", "slide_limit"))
+        maximum = next((v for v in values if isinstance(v, int) and v > 0), None)
+    count_ok = bool(slides) and (exact is None or len(slides) == int(exact)) and (
+        maximum is None or len(slides) <= int(maximum))
+    add("slide_count", count_ok, f"actual {len(slides)}; exact {exact}; max {maximum}")
+    bad_ev, unverified, bad_claims = [], [], []
+    for index, slide in enumerate(slides, 1):
+        evidence = slide.get("evidence") or []
+        eids = []
         if not evidence:
-            bad_ev.append(f"{s.get('id')}: none")
-        elif any(e.get("type") not in EVIDENCE_TYPES or not e.get("ref") or not e.get("source") for e in evidence):
-            bad_ev.append(f"{s.get('id')}: incomplete type/ref/source")
-    checks.append({"name": "evidence_mapping", "pass": not bad_ev,
-                   "detail": f"{len(bad_ev)} slides with absent/incomplete evidence", "missing": bad_ev[:20]})
-    bad_notes = [s.get("id") for s in slides if not (s.get("speaker_notes") or "").strip()]
-    checks.append({"name": "speaker_notes", "pass": not bad_notes,
-                   "detail": f"{len(bad_notes)} slides without speaker notes", "missing": bad_notes[:20]})
-    duplicate_notes = []
-    for s in slides:
-        page = " ".join([s.get("title", "")] + (s.get("bullets") or []))
-        notes = (s.get("speaker_notes") or "").strip()
-        if notes and notes == page.strip():
-            duplicate_notes.append(s.get("id"))
-    checks.append({"name": "notes_not_duplicate", "pass": not duplicate_notes,
-                   "detail": f"{len(duplicate_notes)} notes exactly repeat page text", "missing": duplicate_notes[:20]})
+            bad_ev.append(f"{slide.get('id')}: none")
+        for j, evidence_item in enumerate(evidence, 1):
+            eid = evidence_item.get("id") or f"s{index}e{j}"
+            eids.append(eid)
+            required = ("type", "ref", "source")
+            if evidence_item.get("type") not in EVIDENCE_TYPES or any(not evidence_item.get(k) for k in required):
+                bad_ev.append(f"{slide.get('id')}:{eid} incomplete type/ref/source")
+            if strict and not evidence_item.get("locator"):
+                bad_ev.append(f"{slide.get('id')}:{eid} missing locator")
+            verification = evidence_item.get("verification", "unverified")
+            if verification not in VERIFICATION_STATES:
+                bad_ev.append(f"{slide.get('id')}:{eid} invalid verification")
+            if verification != "verified":
+                unverified.append(f"{slide.get('id')}:{eid}:{verification}")
+        claims = slide.get("claims") or []
+        for claim in claims:
+            refs = claim.get("evidence_ids") or []
+            if not claim.get("text") or not refs or any(ref not in eids for ref in refs):
+                bad_claims.append(f"{slide.get('id')}:{claim.get('text', '')[:40]}")
+        # Auto-mapped title/bullets are backed by all page evidence; explicit claims must be precise.
+        if not claims and NUMBER_RE.search(" ".join([slide.get("title", "")] + (slide.get("bullets") or []))) and not evidence:
+            bad_claims.append(f"{slide.get('id')}: quantitative text without evidence")
+    add("evidence_mapping", not bad_ev, f"{len(bad_ev)} absent/incomplete evidence records", bad_ev)
+    add("source_verification", not unverified, f"{len(unverified)} evidence records not verified", unverified)
+    add("claim_binding", not bad_claims, f"{len(bad_claims)} claims without valid evidence_ids", bad_claims)
+    bad_notes, duplicate_notes = [], []
+    import difflib
+    for slide in slides:
+        page = " ".join([slide.get("title", "")] + (slide.get("bullets") or []))
+        notes = (slide.get("speaker_notes") or "").strip()
+        if len(notes) < 20:
+            bad_notes.append(slide.get("id"))
+        if notes and difflib.SequenceMatcher(None, _normal_text(notes), _normal_text(page)).ratio() > 0.82:
+            duplicate_notes.append(slide.get("id"))
+    add("speaker_notes", not bad_notes, f"{len(bad_notes)} notes absent or shorter than 20 characters", bad_notes)
+    add("notes_not_duplicate", not duplicate_notes, f"{len(duplicate_notes)} notes too similar to page", duplicate_notes)
     bad_visuals = []
-    for s in slides:
-        for v in s.get("visuals") or []:
-            label = f"{s.get('id')}:{v.get('ref')}"
-            if v.get("kind") not in VISUAL_KINDS or not v.get("ref") or not v.get("source") or not v.get("image"):
+    visual_count = 0
+    for slide in slides:
+        for visual in slide.get("visuals") or []:
+            visual_count += 1
+            label = f"{slide.get('id')}:{visual.get('ref')}"
+            path = Path(str(visual.get("image", "")))
+            if visual.get("kind") not in VISUAL_KINDS or not visual.get("ref") or not visual.get("source") or not visual.get("image"):
                 bad_visuals.append(label + " incomplete kind/ref/source/image")
-            elif v.get("kind") == "redraw" and not v.get("data_source"):
-                bad_visuals.append(label + " redraw without data_source")
-    checks.append({"name": "visual_binding", "pass": not bad_visuals,
-                   "detail": f"{sum(len(s.get('visuals') or []) for s in slides)} visuals; {len(bad_visuals)} invalid",
-                   "missing": bad_visuals[:20]})
-    crowded = [s.get("id") for s in slides
-               if len(s.get("bullets") or []) > 6 or any(len(str(b)) > 120 for b in s.get("bullets") or [])]
-    checks.append({"name": "readability", "pass": not crowded,
-                   "detail": f"{len(crowded)} slides exceed 6 bullets or 120 chars/bullet", "missing": crowded[:20]})
+            elif not path.is_file() or path.suffix.lower().lstrip(".") not in IMAGE_EXTS:
+                bad_visuals.append(label + " image missing or not PNG/JPEG")
+            else:
+                try:
+                    _image_pixels(path)
+                except Exception as exc:
+                    bad_visuals.append(label + " " + str(exc))
+            if visual.get("kind") == "redraw" and (not visual.get("data_source") or not visual.get("data_mapping")):
+                bad_visuals.append(label + " redraw lacks data_source/data_mapping")
+            if visual.get("kind") == "schematic" and not visual.get("caption"):
+                bad_visuals.append(label + " schematic needs an explicit schematic caption")
+    add("visual_binding", not bad_visuals, f"{visual_count} visuals; {len(bad_visuals)} invalid", bad_visuals)
+    crowded = [s.get("id") for s in slides if len(s.get("bullets") or []) > 5 or
+               any(len(str(b)) > 100 for b in s.get("bullets") or []) or
+               len(str(s.get("title", ""))) > 100 or
+               sum(len(str(b)) for b in s.get("bullets") or []) > 450]
+    add("readability", not crowded, f"{len(crowded)} slides exceed 5 bullets/100 chars/450 total chars", crowded)
+    placeholders = []
+    for slide in slides:
+        fields = [slide.get("title", ""), slide.get("speaker_notes", "")] + (slide.get("bullets") or [])
+        if any(PLACEHOLDER_RE.search(str(value)) for value in fields):
+            placeholders.append(slide.get("id"))
+    add("no_placeholders", not placeholders, f"{len(placeholders)} slides contain placeholder text", placeholders)
     changes = deck.get("changes") or []
     bad_changes = [str(c.get("version")) for c in changes if not c.get("slide") or not c.get("reason")]
-    checks.append({"name": "change_log", "pass": not bad_changes,
-                   "detail": f"{len(changes)} changes; {len(bad_changes)} missing slide/reason", "missing": bad_changes[:20]})
-    hard_names = {"narrative_coverage", "evidence_mapping", "speaker_notes", "notes_not_duplicate", "visual_binding"}
-    hard = [c for c in checks if c["name"] in hard_names]
-    return {"schema_version": SCHEMA, "step": "validate", "pass": all(c["pass"] for c in hard), "checks": checks}
+    version = str(deck.get("version", "v1"))
+    if version not in ("v1", "1", "") and not changes:
+        bad_changes.append(version + ": no changes")
+    add("change_log", not bad_changes, f"{len(changes)} changes; {len(bad_changes)} invalid/missing", bad_changes)
+    hard_names = {"narrative_coverage", "slide_ids", "slide_count", "evidence_mapping", "source_verification",
+                  "claim_binding", "speaker_notes", "notes_not_duplicate", "visual_binding", "readability",
+                  "no_placeholders", "change_log"}
+    return {"schema_version": SCHEMA, "step": "validate", "strict": strict,
+            "pass": all(c["pass"] for c in checks if c["name"] in hard_names), "checks": checks,
+            "unverified_evidence": unverified}
+
+
+
+# --------------------------------------------------------------------------- #
+# deterministic geometry checks and actual rendered-output review records
+# --------------------------------------------------------------------------- #
+
+def _intersection(a: Dict[str, float], b: Dict[str, float]) -> float:
+    w = max(0.0, min(a["left"] + a["width"], b["left"] + b["width"]) - max(a["left"], b["left"]))
+    h = max(0.0, min(a["top"] + a["height"], b["top"] + b["height"]) - max(a["top"], b["top"]))
+    return w * h
+
+
+def audit_layout(pptx_path: str, render: Optional[Dict[str, Any]] = None,
+                 deck: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    manifest = inspect_pptx(pptx_path)
+    size = manifest["slide_size_inches"]
+    errors, warnings, rows = [], [], []
+    for slide in manifest["slides"]:
+        number = slide["number"]
+        records = [("text", s) for s in slide["shapes"] if s.get("text")] + [
+            ("picture", p) for p in slide.get("pictures") or []]
+        for kind, record in records:
+            geo = record.get("geometry")
+            if not geo:
+                continue
+            if geo["left"] < -0.01 or geo["top"] < -0.01 or geo["width"] <= 0 or geo["height"] <= 0 or \
+               geo["left"] + geo["width"] > size["width"] + 0.01 or geo["top"] + geo["height"] > size["height"] + 0.01:
+                errors.append(f"slide {number} {record.get('name')}: outside slide bounds")
+            if kind == "text" and record.get("font_sizes_pt"):
+                font = max(record["font_sizes_pt"])
+                capacity = max(1.0, (geo["width"] * 72 - 12) / font)
+                lines = 0
+                for para in record.get("paragraphs") or [record.get("text", "")]:
+                    units = sum(1.0 if ord(ch) > 255 else 0.55 for ch in para)
+                    lines += max(1, math.ceil(units / capacity))
+                needed = lines * font * 1.2 / 72
+                if needed > geo["height"] * 1.12:
+                    message = f"slide {number} {record.get('name')}: estimated {needed:.2f}in text in {geo['height']:.2f}in box"
+                    (warnings if record.get("autofit") else errors).append(message + (" (autofit; inspect PNG)" if record.get("autofit") else ""))
+        texts = [r for k, r in records if k == "text" and r.get("geometry")]
+        pictures = [r for k, r in records if k == "picture" and r.get("geometry")]
+        for text in texts:
+            for picture in pictures:
+                overlap = _intersection(text["geometry"], picture["geometry"])
+                smaller = min(text["geometry"]["width"] * text["geometry"]["height"],
+                              picture["geometry"]["width"] * picture["geometry"]["height"])
+                if smaller and overlap / smaller > 0.15:
+                    warnings.append(f"slide {number}: text/picture overlap {text.get('name')} / {picture.get('name')}; inspect PNG")
+        rows.append({"slide": number, "text_shapes": len(texts), "pictures": len(pictures)})
+    if deck:
+        spec_slides = _deck_root(deck).get("slides") or []
+        if len(spec_slides) != manifest["slide_count"]:
+            errors.append("spec slide count differs from final PPTX")
+        for index, spec_slide in enumerate(spec_slides):
+            if index >= len(manifest["slides"]):
+                break
+            actual = manifest["slides"][index]
+            visible = _normal_text(" ".join(s.get("text", "") for s in actual["shapes"]))
+            if _normal_text(spec_slide.get("title")) not in visible:
+                errors.append(f"slide {index + 1}: spec title differs from final PPTX text")
+            expected_notes = _normal_text(spec_slide.get("speaker_notes"))
+            if expected_notes and expected_notes != _normal_text(actual.get("speaker_notes")):
+                errors.append(f"slide {index + 1}: speaker notes differ between spec and final PPTX")
+            expected_visuals = len(spec_slide.get("visuals") or [])
+            if len(actual.get("pictures") or []) < expected_visuals:
+                errors.append(f"slide {index + 1}: final PPTX has fewer pictures than spec visuals")
+    if render:
+        if not render.get("pass"):
+            errors.append("render report is not passing")
+        if render.get("page_count") != manifest["slide_count"]:
+            errors.append("PDF page count differs from PPTX slide count")
+        if deck and render.get("text_pages"):
+            slides = _deck_root(deck).get("slides") or []
+            for index, slide in enumerate(slides):
+                if index >= len(render["text_pages"]):
+                    errors.append(f"slide {index + 1}: no extracted rendered text")
+                    continue
+                title = _normal_text(slide.get("title"))
+                page = _normal_text(render["text_pages"][index])
+                if title and title not in page:
+                    errors.append(f"slide {index + 1}: title absent from rendered PDF text; possible clipping/font failure")
+    return {"schema_version": SCHEMA, "step": "layout", "pass": not errors,
+            "slide_count": manifest["slide_count"], "errors": errors, "warnings": warnings, "slides": rows,
+            "note": "Geometry heuristics do not replace per-page PNG inspection."}
+
+
+def validate_review(review: Dict[str, Any], render: Dict[str, Any], slide_count: int) -> Dict[str, Any]:
+    errors = []
+    rows = review.get("slides") or []
+    by_number = {int(row.get("slide", 0)): row for row in rows}
+    required = {"text_overflow", "figure_cropping", "font_glyphs", "legibility", "source_labels"}
+    expected_pngs = {str(Path(p).resolve()): p for p in render.get("pngs") or []}
+    for number in range(1, slide_count + 1):
+        row = by_number.get(number)
+        if not row:
+            errors.append(f"slide {number}: missing visual review")
+            continue
+        if not row.get("inspected"):
+            errors.append(f"slide {number}: inspected is not true")
+        png = str(Path(str(row.get("png", ""))).resolve())
+        if png not in expected_pngs:
+            errors.append(f"slide {number}: review PNG is not a rendered output")
+        elif row.get("png_sha256") != hashlib.sha256(Path(png).read_bytes()).hexdigest():
+            errors.append(f"slide {number}: png_sha256 does not match rendered file")
+        checks = row.get("checks") or {}
+        if set(checks) != required or not all(checks.get(k) is True for k in required):
+            errors.append(f"slide {number}: checks must pass exactly {sorted(required)}")
+        if not row.get("pass"):
+            errors.append(f"slide {number}: reviewer reported failure: {row.get('issues') or 'no issue detail'}")
+    return {"schema_version": SCHEMA, "step": "review", "pass": not errors,
+            "reviewed_slides": len(by_number), "errors": errors,
+            "note": "The record attests to agent inspection; the tool does not claim autonomous visual understanding."}
 
 
 # --------------------------------------------------------------------------- #
 # render
 # --------------------------------------------------------------------------- #
 
+def _command_log(argv: List[str], timeout: int = 180, capture_limit: int = 2000) -> Dict[str, Any]:
+    proc = subprocess.run(argv, capture_output=True, timeout=timeout)
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    return {"command": argv, "returncode": proc.returncode,
+            "stdout": stdout[-capture_limit:] if capture_limit else stdout,
+            "stderr": stderr[-capture_limit:] if capture_limit else stderr}
+
+
+def _png_size(path: Path) -> Tuple[int, int]:
+    blob = path.read_bytes()
+    if len(blob) < 24 or not blob.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError(f"not a genuine rendered PNG: {path}")
+    return struct.unpack(">II", blob[16:24])
+
+
 def build_render(pptx_path: str, out_prefix: str) -> Dict[str, Any]:
-    if not Path(pptx_path).is_file():
-        raise FileNotFoundError(pptx_path)
+    source = Path(pptx_path).resolve()
+    if not source.is_file():
+        raise FileNotFoundError(str(source))
     try:
-        with zipfile.ZipFile(pptx_path) as z:
-            names = set(z.namelist())
-            if PRESENTATION_PART not in names or not any(n.startswith("ppt/slides/slide") and n.endswith(".xml") for n in names):
-                raise ValueError("input is not a PPTX presentation package")
+        manifest = inspect_pptx(str(source))
+        with zipfile.ZipFile(source) as z:
             if z.testzip() is not None:
                 raise ValueError("PPTX zip integrity check failed")
     except zipfile.BadZipFile as exc:
         raise ValueError("input is not a valid PPTX zip package") from exc
+    tools = {name: shutil.which(name) for name in ("pdftoppm", "pdfinfo")}
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
-    if not soffice:
-        raise RuntimeError("LibreOffice (soffice) not found; cannot render preview")
-    out_dir = str(Path(out_prefix).parent) or "."
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
-    pdf_path = Path(out_prefix).with_suffix(".pdf")
-    proc = subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", out_dir, str(pptx_path)],
-                          capture_output=True, timeout=180)
-    # LibreOffice names output after the source basename; move to the requested prefix if needed
-    default_pdf = Path(out_dir) / (Path(pptx_path).stem + ".pdf")
-    if default_pdf.exists() and default_pdf != pdf_path:
-        default_pdf.replace(pdf_path)
-    if proc.returncode != 0 or not pdf_path.is_file() or pdf_path.stat().st_size == 0:
-        detail = (proc.stdout + proc.stderr).decode("utf-8", errors="replace")[-500:]
-        raise RuntimeError(f"LibreOffice did not produce a readable PDF preview; {detail}")
-    pdftoppm = shutil.which("pdftoppm")
-    png_prefix = out_prefix
-    if pdftoppm:
-        subprocess.run([pdftoppm, "-png", "-r", "150", str(pdf_path), png_prefix], check=True, capture_output=True, timeout=180)
-    return {"schema_version": SCHEMA, "step": "render", "pdf": str(pdf_path),
-            "pdf_bytes": pdf_path.stat().st_size, "png_prefix": png_prefix, "soffice": soffice}
+    if not soffice or not all(tools.values()):
+        raise RuntimeError(f"real rendering requires soffice, pdftoppm and pdfinfo; found {tools}, soffice={soffice}")
+    prefix = Path(out_prefix).resolve()
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    pdf_path = prefix.with_suffix(".pdf")
+    # Remove only this prefix's stale deliverables, so a failed conversion cannot look successful.
+    if pdf_path.is_file():
+        pdf_path.unlink()
+    for old in prefix.parent.glob(prefix.name + "-*.png"):
+        if old.is_file() and re.fullmatch(re.escape(prefix.name) + r"-\d+\.png", old.name):
+            old.unlink()
+    logs = []
+    with tempfile.TemporaryDirectory(prefix="ppt-render-", dir=str(prefix.parent)) as temp_name:
+        temp = Path(temp_name)
+        profile = temp / "lo-profile"
+        command = [soffice, "--headless", f"-env:UserInstallation={profile.resolve().as_uri()}",
+                   "--convert-to", "pdf", "--outdir", str(temp), str(source)]
+        log = _command_log(command)
+        logs.append(log)
+        produced = temp / (source.stem + ".pdf")
+        if log["returncode"] != 0 or not produced.is_file() or produced.stat().st_size < 100 or \
+           not produced.read_bytes().startswith(b"%PDF"):
+            raise RuntimeError(f"LibreOffice did not produce a valid PDF: {log['stdout']} {log['stderr']}")
+        info_log = _command_log([tools["pdfinfo"], str(produced)])
+        logs.append(info_log)
+        match = re.search(r"^Pages:\s+(\d+)", info_log["stdout"], re.M)
+        if info_log["returncode"] != 0 or not match:
+            raise RuntimeError("pdfinfo could not read rendered PDF")
+        page_count = int(match.group(1))
+        if page_count != manifest["slide_count"]:
+            raise RuntimeError(f"rendered PDF has {page_count} pages but PPTX has {manifest['slide_count']} slides")
+        ppm_log = _command_log([tools["pdftoppm"], "-png", "-r", "144", str(produced), str(temp / "page")])
+        logs.append(ppm_log)
+        generated = sorted(temp.glob("page-*.png"), key=lambda p: int(re.search(r"(\d+)$", p.stem).group(1)))
+        if ppm_log["returncode"] != 0 or len(generated) != page_count:
+            raise RuntimeError(f"pdftoppm produced {len(generated)} PNGs for {page_count} PDF pages")
+        # Publish only a complete set.
+        shutil.copyfile(produced, pdf_path)
+        pngs = []
+        for index, image in enumerate(generated, 1):
+            target = prefix.parent / f"{prefix.name}-{index}.png"
+            shutil.copyfile(image, target)
+            width, height = _png_size(target)
+            if width < 100 or height < 100 or target.stat().st_size < 1000:
+                raise RuntimeError(f"implausibly small/blank render artifact: {target}")
+            pngs.append(str(target))
+        text_pages = []
+        pdftotext = shutil.which("pdftotext")
+        if pdftotext:
+            text_log = _command_log([pdftotext, "-layout", str(produced), "-"], capture_limit=0)
+            logs.append(text_log)
+            if text_log["returncode"] == 0:
+                text_pages = text_log["stdout"].split("\f")
+                while text_pages and not text_pages[-1].strip():
+                    text_pages.pop()
+        pdffonts = shutil.which("pdffonts")
+        fonts = None
+        if pdffonts:
+            font_log = _command_log([pdffonts, str(produced)])
+            logs.append(font_log)
+            fonts = font_log["stdout"] if font_log["returncode"] == 0 else None
+    return {"schema_version": SCHEMA, "step": "render", "pass": True,
+            "pptx_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "pdf": str(pdf_path), "pdf_bytes": pdf_path.stat().st_size,
+            "pdf_sha256": hashlib.sha256(pdf_path.read_bytes()).hexdigest(),
+            "pngs": pngs, "page_count": len(pngs), "slide_count": manifest["slide_count"],
+            "png_dimensions": [_png_size(Path(p)) for p in pngs], "soffice": soffice,
+            "text_pages": text_pages, "fonts": fonts, "commands": logs}
+
+
+
+# --------------------------------------------------------------------------- #
+# one-command Harbor case pipeline and complete result.json
+# --------------------------------------------------------------------------- #
+
+def _read_json(path: str) -> Dict[str, Any]:
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"expected a JSON object: {path}")
+    return value
+
+
+def _atomic_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+
+
+def _file_record(path: Path) -> Dict[str, Any]:
+    return {"path": str(path.resolve()), "bytes": path.stat().st_size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def _contract_fields(contract: Any) -> List[str]:
+    if isinstance(contract, dict):
+        if isinstance(contract.get("properties"), dict):
+            return list(contract["properties"])
+        return [str(k) for k in contract]
+    if isinstance(contract, list):
+        return [str(x.get("name") or x.get("key")) if isinstance(x, dict) else str(x)
+                for x in contract if (isinstance(x, dict) and (x.get("name") or x.get("key"))) or isinstance(x, str)]
+    if isinstance(contract, str) and contract.strip():
+        return [contract.strip()]
+    return []
+
+
+def _default_output_value(field: str, artifacts: Dict[str, str], result: Dict[str, Any]) -> Any:
+    key = field.lower()
+    if key == "case_id":
+        return result["case_id"]
+    if key == "status":
+        return result["status"]
+    if key in ("sources", "source_records"):
+        return result["sources"]
+    if key in ("uncertainty", "uncertainties", "limitations"):
+        return result["uncertainty"]
+    if key in ("changes", "change_records", "version_history"):
+        return result["changes"]
+    if "mapping" in key or key in ("evidence", "evidence_map", "slide_evidence", "speaker_notes", "notes"):
+        return artifacts.get("mapping")
+    if "manifest" in key:
+        return artifacts.get("manifest")
+    if "diff" in key:
+        return artifacts.get("diff")
+    if "layout" in key or "validation" in key or key == "checks":
+        return artifacts.get("layout" if "layout" in key else "validation")
+    if "png" in key or "previews" in key or "preview_images" in key:
+        return result.get("previews") or []
+    if "pdf" in key or key in ("render", "rendered_deck"):
+        return artifacts.get("pdf")
+    if "pptx" in key or "presentation" in key or key in ("deck", "editable_deck", "slides"):
+        return artifacts.get("deck")
+    if key in ("run_log", "logs", "run_record"):
+        return artifacts.get("run_report")
+    return None
+
+
+def _make_result(case: Dict[str, Any], contract: Any, deck: Dict[str, Any],
+                 status: str, errors: List[str], warnings: List[str], artifacts: Dict[str, str],
+                 changes: List[Any], output_values: Dict[str, Any], previews: Optional[List[str]] = None) -> Dict[str, Any]:
+    deck_root = _deck_root(deck)
+    uncertainty = []
+    for item in (deck_root.get("uncertainty") or []):
+        if item not in uncertainty:
+            uncertainty.append(item)
+    for slide in deck_root.get("slides") or []:
+        for item in slide.get("uncertainty") or []:
+            if item not in uncertainty:
+                uncertainty.append(item)
+    uncertainty.extend(x for x in errors + warnings if x not in uncertainty)
+    result = {"schema_version": SCHEMA, "case_id": case.get("case_id", "unknown"),
+              "status": status, "output_contract": contract, "sources": [],
+              "uncertainty": uncertainty, "changes": changes, "errors": errors, "warnings": warnings,
+              "previews": previews or [], "artifacts": artifacts, "missing_output_fields": []}
+    # The caller replaces sources with actual hashed inputs; keeping construction pure avoids fake paths.
+    result["sources"] = output_values.pop("_sources", [])
+    for field in _contract_fields(contract):
+        if field == "case_id":
+            value = result["case_id"]
+        elif field.lower() == "status":
+            value = status
+        else:
+            value = output_values.get(field, _default_output_value(field, artifacts, result))
+        result[field] = value
+    result["missing_output_fields"] = [f for f in _contract_fields(contract)
+                                      if f not in ("status", "uncertainty", "uncertainties") and
+                                      (f not in result or result[f] is None or result[f] == "" or
+                                       (result[f] == [] and f not in ("changes", "change_records", "version_history")))]
+    return result
+
+
+def _find_starting_deck(case: Dict[str, Any], deck: Dict[str, Any], case_path: Path,
+                        explicit: Optional[str]) -> Optional[Path]:
+    candidates = [explicit, (_deck_root(deck).get("constraints") or {}).get("starting_deck")]
+    candidates += _deep_key_values(case, ("starting_deck", "starting_pptx", "template_pptx"))
+    for candidate in candidates:
+        if not candidate or str(candidate).lower() in ("none", "null"):
+            continue
+        path = Path(str(candidate))
+        if not path.is_absolute():
+            path = case_path.parent / path
+        if path.suffix.lower() != ".pptx":
+            raise ValueError(f"starting deck is not PPTX: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        return path.resolve()
+    pptx_files = sorted(case_path.parent.glob("*.pptx"))
+    return pptx_files[0].resolve() if len(pptx_files) == 1 else None
+
+
+def run_case(case_path: str, task_path: str, spec_path: str, output_dir: str,
+             work_dir: Optional[str] = None, base_path: Optional[str] = None,
+             edits_path: Optional[str] = None, values_path: Optional[str] = None,
+             review_path: Optional[str] = None) -> Dict[str, Any]:
+    """Always leave result.json; publish success only after evidence/layout/render/review checks."""
+    output = Path(output_dir).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    work = Path(work_dir).resolve() if work_dir else output.parent / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    case_file = Path(case_path).resolve()
+    task_file = Path(task_path).resolve()
+    case: Dict[str, Any] = {}
+    deck: Dict[str, Any] = {}
+    errors: List[str] = []
+    warnings: List[str] = []
+    artifacts: Dict[str, str] = {}
+    changes: List[Any] = []
+    output_values: Dict[str, Any] = {}
+    contract: Any = {}
+    sources: List[Dict[str, Any]] = []
+
+    def publish(status: str) -> Dict[str, Any]:
+        values = dict(output_values)
+        values["_sources"] = sources
+        result = _make_result(case, contract, deck, status, errors, warnings,
+                              artifacts, changes, values, [p for p in artifacts.values() if p.endswith(".png")])
+        _atomic_json(output / "result.json", result)
+        return result
+
+    try:
+        case = _read_json(str(case_file))
+        contract = case.get("output_contract", {})
+        if values_path:
+            raw_values = _read_json(values_path)
+            output_values = raw_values.get("output_values", raw_values)
+        publish("partial")  # honest early deliverable before expensive operations
+        if not task_file.is_file():
+            raise FileNotFoundError(str(task_file))
+        task_text = task_file.read_text(encoding="utf-8")
+        deck = _deck_root(_read_json(spec_path))
+        changes.extend(deck.get("changes") or [])
+        sources = []
+        for path in [case_file, task_file, Path(spec_path).resolve()]:
+            sources.append(_file_record(path))
+        paper = (deck.get("paper") or {}).get("source")
+        if paper:
+            paper_path = Path(str(paper))
+            if not paper_path.is_absolute():
+                paper_path = case_file.parent / paper_path
+            if paper_path.is_file():
+                sources.append(_file_record(paper_path))
+            else:
+                errors.append(f"paper source not found: {paper_path}")
+        known_sources = {record["path"] for record in sources}
+        for slide in deck.get("slides") or []:
+            candidates = [e.get("source") for e in slide.get("evidence") or []] + [
+                v.get("image") for v in slide.get("visuals") or []]
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                path = Path(str(candidate))
+                if not path.is_absolute():
+                    path = case_file.parent / path
+                if path.is_file() and str(path.resolve()) not in known_sources:
+                    sources.append(_file_record(path))
+                    known_sources.add(str(path.resolve()))
+        validation = build_validate(deck, case, strict=True)
+        _atomic_json(output / "validation.json", validation)
+        artifacts["validation"] = str((output / "validation.json").resolve())
+        if not validation["pass"]:
+            errors.extend(f"validation {c['name']}: {c['detail']}" for c in validation["checks"] if not c["pass"])
+        base = _find_starting_deck(case, deck, case_file, base_path)
+        deck_path = output / "deck.pptx"
+        if base:
+            base_manifest = inspect_pptx(str(base))
+            _atomic_json(output / "base_manifest.json", base_manifest)
+            artifacts["base_manifest"] = str((output / "base_manifest.json").resolve())
+            if edits_path:
+                edits = _read_json(edits_path)
+            else:
+                raw_spec = _read_json(spec_path)
+                operations = raw_spec.get("edit_operations") or deck.get("edit_operations")
+                edits = {"operations": operations or []}
+            if not edits.get("operations"):
+                raise ValueError("editing mode requires explicit edits.json/edit_operations on the supplied deck")
+            edits.setdefault("expected_sha256", base_manifest["sha256"])
+            edits.setdefault("expected_template_hashes", base_manifest["template_hashes"])
+            edits["expected_slide_count"] = len(deck.get("slides") or [])
+            edit_report = edit_pptx(str(base), edits, str(deck_path))
+            changes.extend(edit_report["changes"])
+            diff = diff_decks(str(base), str(deck_path))
+        else:
+            build_report = write_pptx(deck, str(deck_path))
+            changes.extend({"op": "create_slide", "slide": i, "reason": "new deck from supplied spec"}
+                           for i in range(1, build_report["slides"] + 1))
+            diff = {"schema_version": SCHEMA, "step": "diff", "mode": "new",
+                    "slides_before": 0, "slides_after": build_report["slides"],
+                    "changed_slides": [{"slide": i, "change": "created from validated spec"}
+                                       for i in range(1, build_report["slides"] + 1)]}
+        artifacts["deck"] = str(deck_path.resolve())
+        manifest = inspect_pptx(str(deck_path))
+        _atomic_json(output / "manifest.json", manifest)
+        artifacts["manifest"] = str((output / "manifest.json").resolve())
+        _atomic_json(output / "diff.json", diff)
+        artifacts["diff"] = str((output / "diff.json").resolve())
+        mapping = build_map(deck)
+        _atomic_json(output / "mapping.json", mapping)
+        artifacts["mapping"] = str((output / "mapping.json").resolve())
+        publish("partial")
+        render = build_render(str(deck_path), str(output / "deck"))
+        _atomic_json(output / "render.json", render)
+        artifacts["render_report"] = str((output / "render.json").resolve())
+        artifacts["pdf"] = str(Path(render["pdf"]).resolve())
+        for index, png in enumerate(render["pngs"], 1):
+            artifacts[f"preview_{index}"] = str(Path(png).resolve())
+        layout = audit_layout(str(deck_path), render, deck)
+        _atomic_json(output / "layout.json", layout)
+        artifacts["layout"] = str((output / "layout.json").resolve())
+        errors.extend(layout["errors"])
+        warnings.extend(layout["warnings"])
+        review_report = None
+        if review_path:
+            review_report = validate_review(_read_json(review_path), render, manifest["slide_count"])
+            _atomic_json(output / "review.json", review_report)
+            artifacts["review"] = str((output / "review.json").resolve())
+            errors.extend(review_report["errors"])
+        else:
+            errors.append("visual review missing: inspect every deck-N.png and supply --review before success")
+        run_report = {"schema_version": SCHEMA, "step": "case", "case_id": case.get("case_id"),
+                      "mode": "edit" if base else "build", "task_sha256": hashlib.sha256(task_text.encode()).hexdigest(),
+                      "validation_pass": validation["pass"], "render_pass": render.get("pass"),
+                      "layout_pass": layout["pass"], "review_pass": bool(review_report and review_report["pass"]),
+                      "errors": errors, "warnings": warnings}
+        _atomic_json(output / "run_report.json", run_report)
+        artifacts["run_report"] = str((output / "run_report.json").resolve())
+        provisional = publish("partial")
+        missing = provisional["missing_output_fields"]
+        status = "success" if validation["pass"] and layout["pass"] and render["pass"] and \
+                 review_report and review_report["pass"] and not missing and not errors else "partial"
+        result = publish(status)
+        run_report["status"] = status
+        run_report["missing_output_fields"] = result["missing_output_fields"]
+        _atomic_json(output / "run_report.json", run_report)
+        return result
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+        failure = {"schema_version": SCHEMA, "step": "case", "errors": errors,
+                   "completed_artifacts": artifacts, "status": "partial" if artifacts.get("deck") else "failed"}
+        _atomic_json(output / "run_report.json", failure)
+        artifacts["run_report"] = str((output / "run_report.json").resolve())
+        return publish(failure["status"])
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Deterministic academic-PPT generation/editing workbench.")
+    ap = argparse.ArgumentParser(description="Evidence-bound academic PPT generation/editing with real export checks.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scaffold"); s.add_argument("--out", default=None)
     s = sub.add_parser("build"); s.add_argument("deck"); s.add_argument("--out", default="deck.pptx")
     s = sub.add_parser("inspect"); s.add_argument("pptx"); s.add_argument("--out", default=None)
     s = sub.add_parser("edit"); s.add_argument("base"); s.add_argument("edits"); s.add_argument("--out", required=True)
     s = sub.add_parser("diff"); s.add_argument("before"); s.add_argument("after"); s.add_argument("--out", default=None)
-    s = sub.add_parser("render"); s.add_argument("pptx"); s.add_argument("--out-prefix", default="deck")
-    s = sub.add_parser("validate"); s.add_argument("deck"); s.add_argument("--out", default=None)
+    s = sub.add_parser("render"); s.add_argument("pptx"); s.add_argument("--out-prefix", default="deck"); s.add_argument("--out", default=None)
+    s = sub.add_parser("layout"); s.add_argument("pptx"); s.add_argument("--render"); s.add_argument("--deck"); s.add_argument("--out", default=None)
+    s = sub.add_parser("validate"); s.add_argument("deck"); s.add_argument("--case"); s.add_argument("--strict", action="store_true"); s.add_argument("--out", default=None)
     s = sub.add_parser("map"); s.add_argument("deck"); s.add_argument("--out", default=None)
+    s = sub.add_parser("case", help="run the complete Harbor case and always write result.json")
+    s.add_argument("--case", required=True); s.add_argument("--task", required=True); s.add_argument("--spec", required=True)
+    s.add_argument("--out", required=True); s.add_argument("--work"); s.add_argument("--base"); s.add_argument("--edits")
+    s.add_argument("--values", help="JSON values for case-specific output_contract fields")
+    s.add_argument("--review", help="per-page visual review JSON, required for success")
     args = ap.parse_args(argv)
     try:
+        if args.cmd == "case":
+            result = run_case(args.case, args.task, args.spec, args.out, args.work,
+                              args.base, args.edits, args.values, args.review)
+            print(json.dumps({"ok": True, "status": result["status"], "out": str(Path(args.out) / "result.json"),
+                              "missing_output_fields": result.get("missing_output_fields", []),
+                              "errors": result.get("errors", [])}, ensure_ascii=False))
+            return 0
         if args.cmd == "scaffold":
-            result = build_scaffold(); payload = json.dumps(result, ensure_ascii=False, indent=2)
+            result = build_scaffold()
         elif args.cmd == "build":
-            result = write_pptx(json.loads(Path(args.deck).read_text(encoding="utf-8")), args.out)
-            payload = json.dumps(result, ensure_ascii=False, indent=2)
+            result = write_pptx(_read_json(args.deck), args.out)
         elif args.cmd == "inspect":
-            result = inspect_pptx(args.pptx); payload = json.dumps(result, ensure_ascii=False, indent=2)
+            result = inspect_pptx(args.pptx)
         elif args.cmd == "edit":
-            result = edit_pptx(args.base, json.loads(Path(args.edits).read_text(encoding="utf-8")), args.out)
-            payload = json.dumps(result, ensure_ascii=False, indent=2)
+            result = edit_pptx(args.base, _read_json(args.edits), args.out)
         elif args.cmd == "diff":
-            result = diff_decks(args.before, args.after); payload = json.dumps(result, ensure_ascii=False, indent=2)
+            result = diff_decks(args.before, args.after)
         elif args.cmd == "render":
-            result = build_render(args.pptx, args.out_prefix); payload = json.dumps(result, ensure_ascii=False, indent=2)
+            result = build_render(args.pptx, args.out_prefix)
+        elif args.cmd == "layout":
+            render = _read_json(args.render) if args.render else None
+            deck = _read_json(args.deck) if args.deck else None
+            result = audit_layout(args.pptx, render, deck)
         elif args.cmd == "map":
-            result = build_map(json.loads(Path(args.deck).read_text(encoding="utf-8")))
-            payload = json.dumps(result, ensure_ascii=False, indent=2)
+            result = build_map(_read_json(args.deck))
         else:
-            result = build_validate(json.loads(Path(args.deck).read_text(encoding="utf-8")))
-            payload = json.dumps(result, ensure_ascii=False, indent=2)
+            result = build_validate(_read_json(args.deck), _read_json(args.case) if args.case else None, args.strict)
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)); return 2
+        print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+        return 2
     out_path = getattr(args, "out", None)
-    if out_path and args.cmd in ("scaffold", "inspect", "diff", "validate", "map"):
-        Path(out_path).write_text(payload, encoding="utf-8")
-        print(json.dumps({"ok": True, "out": out_path, "step": args.cmd}, ensure_ascii=False))
+    if out_path:
+        _atomic_json(Path(out_path), result)
+        print(json.dumps({"ok": True, "out": out_path, "step": args.cmd, "pass": result.get("pass")}, ensure_ascii=False))
     else:
-        print(payload)
-    return 0
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("pass", True) else 3
 
 
 if __name__ == "__main__":

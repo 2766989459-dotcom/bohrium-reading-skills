@@ -1,20 +1,60 @@
-# 生物机制与通路图绘制 Skill：3.0 修订说明
+# 生物机制与通路图 Skill：4.0 实现说明
 
-## 修订依据
+## 本版范围
 
-1.0 Attempt `151489` 的 Harbor 最终分为 55.6667；2.0 Attempt `151700` 为 65.3333，提高 9.6666 分。平台未提供逐项评审文本，因此不把提升归因于某个单一功能，也不据此保证 3.0 提分。
+本版把来源绑定和实际 supplied SVG 编辑纳入同一案例流水线，同时保留既有 pathway 语义、动态图例、数据色标、分层 SVG 和契约字段处理。
 
-2.0 已改进双向/反向关系、动态图例、单位色标、深色节点标签和留痕编辑。代码复核仍发现一个影响完整交付的缺口：规格校验、渲染、mapping 和 result.json 需要 Agent 分步手工拼装，容易漏掉 output_contract 字段或导出检查；数据值也需要手工转录。
+### 实际 SVG 保留式编辑
 
-## 本轮实质改动
+- `edit` 现在读取 `mode: "edit"` 规格中的真实 `source_svg`，不再把修改 JSON 规格当作源图编辑。
+- 支持 `set_text`、`set_attribute`、`set_style`、`move`；所有操作按唯一 XML ID 定位，要求原因、已核验来源和 expected-old 保护。
+- 可声明 supplied SVG 的 SHA-256；默认任一操作失败即全量回滚，不发布半成品 SVG 或派生导出。
+- 成功前后比较所有直接 XML 节点的 tag、属性、文本与 tail，并检查 ID 集合不变；非目标变化会阻止成功。
+- `changes.json` 保存逐项 old/new、理由、来源绑定和保留检查。
+- PNG/PDF 由编辑后的 SVG 实际转换，记录每种转换器的尝试，不以重新生成另一张图代替。
 
-- 新增 `run`：一次命令生成 pathway.svg/png/pdf、pathway_spec.json、mapping.json、validate.json、render_report.json 和 result.json。
-- `result.json` 自动保留 case_id 与全部 output_contract 字段；案例特有字段由规格 `result_fields` 显式提供，缺失时置空、说明并标为 partial，不编造内容。
-- 新增 `import-data`：从实际 CSV/JSON 列导入有限数值、单位与行级来源；不完整行和非数值直接报错。
-- 新增实体 ID、重复数据编码和显式坐标边界检查；无显式 rank 时利用有向关系生成稳定布局顺序。
-- 固定 SVG 哈希盐、去除动态日期元数据并自动创建输出目录；重复渲染结果可字节级比较。
-- 导出检查覆盖文件非空、SVG 真实文本和必要图层，失败进入结构化状态和错误记录。
+### 可解析的来源绑定
 
-## 验证范围
+- `source` 引用注册 ID，注册项必须解析到输入根目录内的真实 text/CSV/JSON/PDF。
+- 记录实际文件哈希、字节数、逐字引文和适用的行号、CSV 行、JSON pointer 或 PDF 页码。
+- 明确区分 `verified`、`unverified`、`missing`；未注册 ID 也属于 missing。
+- 数值编码额外检查显示值与单位是否出现在自己的已核验引文中。
+- `import-data` 同时产生行级编码和可验证来源记录，避免只给表名或任意标签。
+- 校验和 mapping 均声明：来源与结构检查不证明科学正确性。
 
-本地合成回归验证了 CSV 导入、完整契约成功交付、缺字段 partial、真实 SVG/PNG/PDF、来源映射和重复渲染一致性。同一规格两次 SVG 的 SHA256 均为 `44317984c72cce7a742641245c2c38e6ed65567c773578d98bedec5cc0201002`。这些结果是开发测试，不是固定案例答案或本轮平台成绩；正式效果以重新提交后的 Harbor 评测为准。
+### 案例闭环与视觉复核
+
+- `run` 自动识别生成/编辑模式，输出 spec、mapping、validate、render/export reports、source manifest、changes 和 result。
+- `result.json` 保留 `case_id` 与全部 `output_contract` 字段；无法自动映射的字段保持空值并明确列出。
+- 输入错误、来源缺口、编辑回滚、转换失败和缺复核分别形成诚实状态与限制，不抹去已存在的部分产物。
+- 新增可选 SVG/PDF 哈希及必需 PNG 哈希的视觉复核记录。当前导出哈希不匹配、复核项不全或未提供复核时，不返回 `success`。
+- 哈希门控只绑定被查看的版本，不把视觉复核或结构通过包装成科学证明。
+
+## 验证方法
+
+`tests/test_pathway_workbench.py` 使用临时创建的合成材料，直接调用模块并测试 CLI 失败路径。测试包括：
+
+- 实际 text、CSV、JSON 和 PDF 来源解析；
+- CSV/JSON 数值及单位绑定；
+- 新图 SVG/PNG/PDF 渲染与解码、PDF 打开/字体/栅格检查；
+- 完整契约保留、缺失字段和来源三态；
+- 实际 supplied SVG 的文本/样式修改、非目标内容不变和 PNG/PDF 再导出；
+- 多操作中旧值不匹配后的原子回滚；
+- 匹配及过期视觉复核哈希的状态门控；
+- 非法输入仍写失败结果。
+
+运行命令：
+
+```bash
+python3 tests/test_pathway_workbench.py
+```
+
+这些是软件回归测试，不是正式案例、预生成答案或科学正确性证明。
+
+## 已知边界
+
+- 既有 SVG 的派生导出依赖 CairoSVG、Inkscape、rsvg-convert 或 ImageMagick；不存在可用转换器时只能诚实交付部分结果。
+- 完整 PDF 检查依赖相应 Poppler 工具；缺工具不会被记为完整通过。
+- XML 保留检查比较结构内容，不保证序列化后的字节格式不变。
+- 保留式编辑不隐式处理复杂节点增删、嵌套文本或路径化文字。
+- 密集通路仍需模型提供布局约束或拆图，最终科学语义仍需实际看图与来源对照。

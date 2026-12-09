@@ -10,8 +10,9 @@ template_workbench.py — template and format adaptation for academic PPTX.
 The tool uses only the Python standard library and the sibling ppt_workbench.py helpers.
 `instantiate` removes template example slides, creates slides linked to actual layouts, clones
 editable placeholders/styles/geometry, writes notes and inserts proportional images. It never
-rewrites slide masters/layouts/theme. Missing slots fail unless explicit text-box fallback is
-enabled and reported. `audit` separates hard integrity checks from visual-review heuristics.
+rewrites slide masters/layouts/theme. Missing slots use a disclosed text-box fallback by default;
+`require_native_placeholders` restores strict failure behavior. `audit` separates hard integrity
+checks from reading-order, alt-text, contrast, and other visual-review findings.
 """
 
 from __future__ import annotations
@@ -40,7 +41,9 @@ from ppt_workbench import (
     _template_hashes, _write_json, _write_package, _xml_bytes,
 )
 
-SCHEMA = "template-workbench/2.0"
+from accessibility_workbench import audit_accessibility, effective_layout_placeholders
+
+SCHEMA = "template-workbench/3.0"
 
 
 def _xfrm(element: ET.Element) -> Optional[ET.Element]:
@@ -132,15 +135,11 @@ def _profile_data(data: Dict[str, bytes]) -> Dict[str, Any]:
         csld = root.find(f"{{{NS_P}}}cSld")
         rels = _read_rels(data, part)
         master = next((r["target"] for r in rels.values() if r["type"].endswith("/slideMaster")), None)
-        placeholders = []
-        for sp in root.findall(f".//{{{NS_P}}}sp"):
-            ph = sp.find(f".//{{{NS_P}}}ph")
-            if ph is None:
-                continue
-            prop = sp.find(f".//{{{NS_P}}}cNvPr")
-            placeholders.append({"type": ph.get("type", "body"), "index": ph.get("idx"),
-                                 "name": prop.get("name") if prop is not None else None,
-                                 "box_emu": _box(_xfrm(sp)), "font_sizes_pt": _font_sizes(sp)})
+        placeholders = effective_layout_placeholders(data, part)
+        for placeholder in placeholders:
+            shape = next((sp for sp in root.findall(f".//{{{NS_P}}}sp")
+                          if _placeholder_key(sp) == (placeholder["type"], placeholder["index"])), None)
+            placeholder["font_sizes_pt"] = _font_sizes(shape) if shape is not None else []
         layouts.append({"part": part, "name": csld.get("name") if csld is not None else None,
                         "type": root.get("type"), "master": master, "placeholders": placeholders})
     masters = sorted(n for n in data if n.startswith("ppt/slideMasters/slideMaster") and n.endswith(".xml"))
@@ -278,7 +277,9 @@ def instantiate_template(template_path: str, deck: Dict[str, Any], out_path: str
     data[PRESENTATION_PART] = _xml_bytes(pres)
     slide_w, slide_h = _slide_size(data)
     slide_records, fallbacks, image_changes = [], [], []
-    allow_fallback = bool(deck.get("allow_textbox_fallback"))
+    # Completion-first default: keep the real layout relationship and explicitly report
+    # any ordinary text-box fallback. Strict native-slot behavior remains opt-in.
+    allow_fallback = bool(deck.get("allow_textbox_fallback", not deck.get("require_native_placeholders", False)))
     for number, spec in enumerate(specs, start=1):
         layout = _select_layout(profile["layouts"], spec)
         part_number = _next_part_number(list(data), "slide", ".xml")
@@ -305,6 +306,14 @@ def instantiate_template(template_path: str, deck: Dict[str, Any], out_path: str
             shape_id += 1
             _set_all_text(clone, "")
             tree.append(clone); cloned.append(clone)
+        # Preserve each layout's relative order within semantic roles while making the
+        # document/screen-reader sequence deterministic: title → subtitle → body → others.
+        role_order = {"title": 0, "ctrTitle": 0, "subTitle": 1, "body": 2, "object": 2, "content": 2}
+        original_order = {id(shape): index for index, shape in enumerate(cloned)}
+        for shape in cloned:
+            tree.remove(shape)
+        for shape in sorted(cloned, key=lambda s: (role_order.get(_placeholder_key(s)[0], 3), original_order[id(s)])):
+            tree.append(shape)
         # Insert the slide relationship before notes/images are attached.
         data[part] = _xml_bytes(root)
         _add_rel(data, part, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout", layout["part"])
@@ -332,7 +341,8 @@ def instantiate_template(template_path: str, deck: Dict[str, Any], out_path: str
             nonlocal shape_id
             shape = find_placeholder(target)
             if shape is None:
-                if not (allow_fallback or spec.get("allow_textbox_fallback")):
+                fallback_allowed = bool(spec.get("allow_textbox_fallback", allow_fallback)) and not spec.get("require_native_placeholders", False)
+                if not fallback_allowed:
                     raise ValueError(f"slide {number}: layout {layout['part']} has no requested {label} placeholder")
                 fallback = _new_textbox(spec if label == "title" else {**spec, "bullets": str(text).split("\n")},
                                         shape_id, label == "title", slide_w, slide_h)
@@ -371,8 +381,22 @@ def instantiate_template(template_path: str, deck: Dict[str, Any], out_path: str
                          "fit": visual.get("fit", "contain")}
             inserted = _insert_image(data, part, operation)
             image_changes.append({"slide": number, "ref": visual.get("ref"), "source": visual.get("source"), **inserted})
+        placeholder_records = []
+        for shape in cloned:
+            key = _placeholder_key(shape)
+            layout_placeholder = next((p for p in layout["placeholders"]
+                                       if (p["type"], p["index"]) == key), {})
+            placeholder_records.append({"name": _shape_name(shape), "type": key[0], "index": key[1],
+                                        "geometry_source": layout_placeholder.get("geometry_source", "layout"),
+                                        "effective_box_emu": layout_placeholder.get("box_emu"),
+                                        "inheritance_chain": [part, layout["part"]] +
+                                            ([layout["master"]] if layout.get("master") else [])})
         slide_records.append({"slide": number, "id": spec.get("id"), "part": part, "layout": layout["part"],
-                              "layout_name": layout["name"], "placeholder_count": len(cloned), "notes_written": bool(notes.strip())})
+                              "layout_name": layout["name"], "master": layout.get("master"),
+                              "native_layout_relationship": True, "placeholder_count": len(cloned),
+                              "placeholder_inheritance": placeholder_records,
+                              "reading_order_rule": "title/subtitle/body/other placeholders, then inserted visuals; stable within role",
+                              "notes_written": bool(notes.strip())})
     if _template_hashes(data) != before_hashes:
         raise AssertionError("instantiate changed master/layout/theme bytes")
     _write_package(data, out_path)
@@ -382,7 +406,11 @@ def instantiate_template(template_path: str, deck: Dict[str, Any], out_path: str
             "template_example_slides_removed": removed, "slide_count": len(slide_records),
             "slides": slide_records, "textbox_fallbacks": fallbacks, "images": image_changes,
             "placeholder_inheritance_complete": not fallbacks,
-            "note": "new slides reference actual template layouts and clone editable placeholders; fallback text boxes are not placeholder inheritance"}
+            "native_layout_inheritance_complete": True,
+            "master_layout_theme_preserved": True,
+            "fallback_policy": "strict-native-placeholders" if deck.get("require_native_placeholders") else
+                               ("explicit-textbox" if deck.get("allow_textbox_fallback") is True else "graceful-explicit-textbox-default"),
+            "note": "new slides reference actual template layouts and retain editable placeholders; slide→layout→master→theme fallbacks are traced; fallback text boxes are disclosed and do not block delivery solely by themselves"}
 
 
 def _image_size(blob: bytes, ext: str) -> Tuple[int, int]:
@@ -514,8 +542,9 @@ def audit_deck(deck_path: str, template_path: str, min_font_pt: float = 10.0) ->
                 if layout_ph and key not in layout_ph:
                     orphan_placeholders.append({"slide": index, "placeholder": key})
             box = _box(_xfrm(shape))
-            if box is None and key in layout_ph:
-                box = layout_ph[key].get("box_emu")
+            if box is None:
+                # The profile's effective box already resolves layout→master fallback.
+                box = layout_ph.get(key, {}).get("box_emu") if key else None
             if box and (box["x"] < 0 or box["y"] < 0 or box["cx"] <= 0 or box["cy"] <= 0 or
                         box["x"] + box["cx"] > slide_w or box["y"] + box["cy"] > slide_h):
                 geometry.append({"slide": index, "shape": _shape_name(shape), "box_emu": box})
@@ -604,13 +633,16 @@ def audit_deck(deck_path: str, template_path: str, min_font_pt: float = 10.0) ->
     checks.append({"name": "title_geometry_consistency", "pass": not title_variants, "severity": "review", "variants": title_variants})
     checks.append({"name": "footer_and_numbering", "pass": True, "severity": "info", "slides": footer_rows,
                    "note": "empty slide footer placeholders may be inherited from layout/master; verify PNGs"})
+    accessibility = audit_accessibility(deck_path)
+    checks.extend(copy.deepcopy(accessibility["checks"]))
     hard_pass = all(c["pass"] for c in checks if c.get("severity") == "hard")
     return {"schema_version": SCHEMA, "step": "audit", "deck": deck_path, "template": template_path,
             "deck_sha256": _file_sha256(deck_path), "template_sha256": _file_sha256(template_path),
             "slide_count": len(_slide_parts(deck)), "layout_usage": layout_usage,
             "theme": deck_profile["theme"], "font_resolution": _font_resolution(typefaces),
+            "accessibility": accessibility, "accessibility_summary": accessibility["summary"],
             "pass": hard_pass, "hard_checks_pass": hard_pass, "checks": checks,
-            "note": "hard checks cover package/layout/geometry/media integrity; heuristic and visual/scientific checks remain separate"}
+            "note": "hard checks cover package/layout/geometry/media integrity; accessibility, heuristic, visual and scientific checks remain separate and do not silently force partial delivery"}
 
 
 def fit_images(base_path: str, rules: Dict[str, Any], out_path: str) -> Dict[str, Any]:

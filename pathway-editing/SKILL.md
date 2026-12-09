@@ -1,9 +1,9 @@
 ---
 name: weekly-skill
-description: Biological mechanism and pathway diagram generation and source-preserving editing. Reads actual mechanism text, figure03 and source data; extracts canonical biological entities, gene/protein kinds, aliases, species, compartments and evidence-strength-labeled relations; renders layered editable SVG with real text, dynamic relation legends, transport/feedback semantics and a unit-bearing data colorbar plus PNG/PDF; validates entity/relation/compartment/data/legend consistency; and applies reasoned edits to the JSON spec without losing source mappings or edit history. Use when biological mechanism material must become a correct, editable, re-exportable pathway figure.
+description: Biological mechanism and pathway diagram generation and source-preserving editing. Reads actual mechanism text, figure03 and source data; imports observed CSV/JSON values without transcription; extracts canonical biological entities, gene/protein kinds, aliases, species, compartments and evidence-strength-labeled relations; renders layered editable SVG with real text, dynamic relation legends, transport/feedback semantics and unit-bearing data colorbars plus PNG/PDF; validates entity/relation/compartment/data/legend/layout consistency; applies reasoned edits with before/after history; and runs a one-command case pipeline that writes all output_contract fields, result.json and export checks. Use when biological mechanism material must become a correct, editable, re-exportable pathway figure.
 ---
 
-# 生物机制与通路图绘制 Skill（2.0）
+# 生物机制与通路图绘制 Skill（3.0）
 
 将机制描述、原始 figure03 和数据表转换为**实体正确、关系语义明确、区室合理、数据可追溯、可编辑并可重新导出**的生物机制图/通路图。评价对象是图面科学内容和证据链，不是装饰效果。
 
@@ -38,7 +38,7 @@ description: Biological mechanism and pathway diagram generation and source-pres
 ## 3. 依赖
 
 - Python 3.8+、matplotlib（scientific-python）。
-- `scripts/pathway_workbench.py`：`scaffold/render/validate/map/edit`。
+- `scripts/pathway_workbench.py`：`scaffold/render/validate/map/edit/import-data/run`。
 - 读取实际 PDF/图像时使用运行时的 `pdf-text-tool`、`pdf-render-tool`、`ocr-tool`；缺字体时用 `font-discovery`。
 
 ## 4. 执行步骤
@@ -61,9 +61,23 @@ python3 scripts/pathway_workbench.py scaffold --out /app/work/pathway.schema.jso
 - `compartments[]`：`id/label/order/source`，按细胞外→膜→胞质→核等真实顺序排列。跨区室的实体移动用 `transport`；跨膜信号不自动改写成转运，需保留来源并在不确定性中说明。
 - `data_encoding[]`：`entity/metric/value/unit/source`，数值必须是源数据中的有限数值；没有数据就不要添加颜色编码。
 - `legend[]`：至少覆盖实际使用的关系类型，建议用 `type/label/source`。渲染器还会根据实际关系生成完整图例，避免固定图例漏项。
-- `layout`：画布、dpi；复杂分支可给实体 `rank/x/y`，否则使用确定性区室内布局。
+- `layout`：画布、dpi；复杂分支可给实体 `rank/x/y`，否则根据有向关系和区室使用确定性布局。
+- `result_fields`：只填写案例特有的 `output_contract` 字段；标准产物路径、状态、来源、校验和导出检查由 `run` 自动写入。未知字段不能留作隐含假设，缺失时结果标为 `partial`。
 
-### 第 2 步：渲染并检查可编辑导出
+### 第 2 步：从源表导入数值（有数据时）
+
+不要手工抄录表达量或置信度。对 CSV/JSON 表使用实际列名和单位生成带来源行号的编码：
+
+```bash
+python3 scripts/pathway_workbench.py import-data /input/source_data.csv \
+  --entity-column entity --value-column expression \
+  --metric expression --unit fold --source source_data \
+  --entity-map /app/work/entity_map.json > /app/work/imported_encoding.json
+```
+
+将 `imported_encoding.json` 的 `data_encoding` 合并进规格，再运行校验。`entity_map.json` 仅在源表名称与规格 ID 不同时提供显式映射；不完整、非数值或非有限值会报错，不插值、不用领域常识补数。
+
+### 第 3 步：渲染并检查可编辑导出
 
 ```bash
 python3 scripts/pathway_workbench.py render /app/work/pathway_spec.json --out-prefix /app/output/pathway
@@ -80,16 +94,16 @@ python3 scripts/pathway_workbench.py render /app/work/pathway_spec.json --out-pr
 
 必须实际查看 PNG 预览，核查箭头方向、遮挡、标签可读性、区室位置、图例和色标；不能只凭文件生成成功判定正确。
 
-### 第 3 步：校验与完整来源映射
+### 第 4 步：校验与完整来源映射
 
 ```bash
 python3 scripts/pathway_workbench.py validate /app/work/pathway_spec.json --out /app/work/validate.json
 python3 scripts/pathway_workbench.py map /app/work/pathway_spec.json --out /app/output/mapping.json
 ```
 
-硬检查包括：实体命名与来源、区室归属与来源、关系端点/类型/方向/证据强度、重复边、数据实体/指标/有限数值/单位/来源、图例覆盖。角色—区室和跨区室非 transport 边另列为生物学复核项，不静默改写。
+硬检查包括：实体命名与来源、实体 ID 唯一性、显式坐标边界、区室归属与来源、关系端点/类型/方向/证据强度、重复边、数据实体/指标/有限数值/单位/来源、重复编码、图例覆盖。角色—区室和跨区室非 transport 边另列为生物学复核项，不静默改写。
 
-### 第 4 步：对既有规格进行留痕编辑
+### 第 5 步：对既有规格进行留痕编辑
 
 不要直接覆盖原规格。将修改写入 `edits.json`，每项有 `reason`，必要时给新 `source`：
 
@@ -115,9 +129,18 @@ python3 scripts/pathway_workbench.py render /app/work/pathway_edited.json --out-
 
 支持 `update_entity`、`add_entity`、`update_relation`、`add_relation`、`remove_relation`、`update_encoding`、`update_compartment`、`update_legend`、`update_layout`。每次操作记录 before/after、原因和来源；未提供新来源时保留原来源。新增实体/关系必须有来源。
 
-### 第 5 步：写结构化结果
+### 第 6 步：一键生成完整案例交付
 
-`result.json` 字段名以 `output_contract` 为准，至少包含：
+完成规格和必要编辑后，优先使用 `run`，不要手工拼接结果文件：
+
+```bash
+python3 scripts/pathway_workbench.py run /app/work/pathway_spec.json \
+  --case /input/case.json --out-dir /app/output
+```
+
+`run` 自动执行校验、来源映射、SVG/PNG/PDF 渲染，并写入 `pathway_spec.json`、`mapping.json`、`validate.json`、`render_report.json` 和 `result.json`。它保留 `case_id` 与 `output_contract` 的每个原字段；标准字段填实际产物路径，案例特有字段读取规格的 `result_fields`。缺字段、校验失败或导出失败会分别写入不确定性、错误或 `partial/failed` 状态。
+
+结果骨架如下（字段名以实际 `output_contract` 为准）：
 
 ```json
 {
@@ -130,6 +153,8 @@ python3 scripts/pathway_workbench.py render /app/work/pathway_edited.json --out-
 }
 ```
 
+最后查看 `/app/output/pathway.png`，核对科学语义和可读性，并检查 `result.json` 的状态、字段、来源和不确定性；`success` 只表示结构与导出检查完成，不替代科学内容判断。
+
 ## 5. 异常处理
 
 | 情况 | 处置 |
@@ -141,6 +166,8 @@ python3 scripts/pathway_workbench.py render /app/work/pathway_edited.json --out-
 | 分支/反馈过密、标签遮挡 | 提供 `rank/x/y` 或拆图，保留源规格和预览 |
 | 字体缺失、导出失败 | 用 font-discovery 回退；保留 SVG 源文件，`partial` 写明原因 |
 | 编辑缺 reason、来源或目标不存在 | 编辑命令失败并指出操作，不写回未确认版本 |
+| output_contract 特有字段缺值 | `run` 保留字段并置空，状态改为 `partial`，列出待补字段 |
+| 重复实体/编码或显式坐标越界 | 校验失败，先修正 ID、数据行或画布坐标 |
 
 ## 6. 最小调用示例（示意）
 
@@ -148,11 +175,12 @@ python3 scripts/pathway_workbench.py render /app/work/pathway_edited.json --out-
 
 ```bash
 python3 scripts/pathway_workbench.py scaffold --out pathway.schema.json
+python3 scripts/pathway_workbench.py import-data source_data.csv --entity-column entity --value-column expression --metric expression --unit fold --source source_data > imported_encoding.json
 python3 scripts/pathway_workbench.py validate pathway_spec.json --out validate.json
 python3 scripts/pathway_workbench.py map pathway_spec.json --out mapping.json
 python3 scripts/pathway_workbench.py render pathway_spec.json --out-prefix pathway
 python3 scripts/pathway_workbench.py edit pathway_spec.json edits.json --out pathway_edited.json
-python3 scripts/pathway_workbench.py render pathway_edited.json --out-prefix pathway_edited
+python3 scripts/pathway_workbench.py run pathway_edited.json --case case.json --out-dir output
 ```
 
 示意规格片段：
@@ -165,7 +193,7 @@ python3 scripts/pathway_workbench.py render pathway_edited.json --out-prefix pat
 }
 ```
 
-示意渲染结果包含真实 SVG 文本、关系/实体/区室/图例图层、PNG 预览和 PDF 导出；`edit` 返回逐项 before/after 和校验结果。
+示意 `run` 结果包含真实 SVG 文本、关系/实体/区室/图例图层、PNG 预览、PDF 导出、完整来源映射、导出检查以及保留全部契约字段的 `result.json`；`edit` 返回逐项 before/after 和校验结果。
 
 ## 7. 已知限制
 

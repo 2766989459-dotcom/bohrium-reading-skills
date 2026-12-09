@@ -1,147 +1,295 @@
 ---
 name: weekly-skill
-description: Experimental-setup and research-workflow (technical route) diagram drawing. Extracts apparatus components with named ports and port-to-port links (material/energy/info flow, direction-coded), or ordered steps with sequence/branch/merge/recycle/waste edges and milestones, renders a layered editable SVG plus PNG/PDF exports via matplotlib, and validates component/step sources, port-to-port link validity, step order, flow direction, milestone references and legend consistency. Use when an apparatus description, protocol or technical route must become a correct, editable, re-exportable workflow figure without invented parts, reversed flow, or misnumbered steps.
+description: Source-bound experimental apparatus and technical-route figures. Builds or edits editable layered SVG with verified evidence anchors, named-port and ordered-route topology, source-valued visual mappings, deterministic layout, PNG/PDF exports and real export inspection. Use for apparatus assembly, material/energy/information flow, ordered protocols, branch/merge/recycle/waste routes, milestones, or explicit edits to an existing SVG; preserves scientific judgement with the model and emits a Harbor contract-complete result.json.
 ---
 
 # 实验装置图与技术路线图 Skill
 
-把装置清单/工艺描述/方法段落走通「读材料 → 定实体—连接—步骤—流向 → 出可编辑源文件与导出件」，产出**每个实体可回溯、连接与先后顺序成立、可编辑可复跑**的实验装置图与技术路线图。三可检验点：**每个实体能回到输入材料；实体间连接与顺序成立；交付物可打开、修改并复跑出同一张图**。
+把**实际输入材料**转成可追溯、可编辑、可复跑的装置图/技术路线图，或对已有 SVG 做保留来源的精确编辑。模型负责科研阅读与判断；`setup_workbench.py` 负责证据锚定、结构校验、布图、导出和真实文件检查。
 
-本 Skill 采用「确定性脚本绘图/校验 + 模型做科学判断」两层，支持 **apparatus（装置）** 与 **route（技术路线）** 两种模式。
+**成功导出不等于科学正确。** 最终仍须由模型逐条对照原文检查实体、接口、方向、顺序、数值与任务要求。
 
----
+## 1. 触发与边界
 
-## 1. 适用与不适用
+适用于：
 
-**适用**：实验装置图、工艺流程图、技术路线图、步骤流程图。
+- 装置清单、装配说明、方法段落 → 部件/接口/连接图；
+- 工艺或实验步骤 → 编号、主序列、并行分支、合流、回流、废料与里程碑；
+- 物料、能量、信息流向与源数据到图面编码的映射；
+- 已有 SVG 的改名、属性、样式或位置编辑，并保留未指定节点。
 
-**不适用**：数据分析与数值拟合；实验方案本身的科学合理性判断；论文排版与期刊投稿格式适配。
+不适用于：数值拟合、实验方案合理性裁决、期刊排版。没有事实依据时不补造部件、接口、关系、步骤、数值或“人工确认”。材料缺失、科学上无法判断和软件运行失败必须分开报告。
 
----
+## 2. Harbor 运行时契约
 
-## 2. 输入与输出（运行时契约）
-
-| 路径 | 含义 |
+| 路径 | 用途 |
 |-|-|
-| `/input/case.json` | `case_id`、`output_contract`、材料（装置清单/方法段落/工艺描述）路径 |
-| `/input/task.md` | 图型（装置/路线）、样式、导出参数 |
-| `/input/*.md|.txt|.csv|.json|.pdf` | 事实底稿 |
-| `/app/work` | 中间产物 |
-| `/app/output` | 最终交付 |
+| `/input/case.json` | 实际 `case_id`、`output_contract` 和案例元数据 |
+| `/input/task.md` | 实际任务、图型、编辑和导出要求 |
+| `/input/**` | 原始文本、CSV/JSON、PDF、已有 SVG 等事实材料；读取内容，不凭文件名猜答案 |
+| `/app/work/setup_spec.json` | 模型根据实际材料填写的规格 |
+| `/app/work` | 中间检查、PDF 重渲染检查图等 |
+| `/app/output` | 最终图稿、来源映射、检查记录和 `result.json` |
 
-最终交付：
+已安装 Skill 的脚本路径为：
 
-- `/app/output/result.json`：`case_id` + `output_contract` **全部字段** + `status`、`sources`、`uncertainty`、`changes`；
-- `/app/output/setup.svg`：**分层可编辑源文件**（真实 `<text>`；`layer-component/port/link/step/milestone/legend` 分组）；
-- `/app/output/setup.png`、`setup.pdf`：渲染预览与向量导出；
-- `/app/output/setup_spec.json` 与 `mapping.json`：部件/步骤/连接清单与**实体—边→来源映射**。
-
----
-
-## 3. 依赖
-
-- Python 3.8+、`matplotlib`（运行时 scientific-python 自带）。
-- 自带 `scripts/setup_workbench.py`（`scaffold/render/validate/map` 四命令）。
-
----
-
-## 4. 执行步骤
-
-### 第 0 步：读输入与材料
-
-```bash
-cat /input/case.json && cat /input/task.md && ls /input
+```text
+/skills/weekly-skill/scripts/setup_workbench.py
 ```
 
-读实际文件；同类部件按 id 编号区分（pump1/pump2），接口、编号、流向照抄材料。
+不得在规格、映射或日志中写预制的正式案例答案、对照结果、平台分数或虚构运行记录。
 
-### 第 1 步：脚手架（规格 schema）
+## 3. 必须执行的流程
 
-```bash
-python3 scripts/setup_workbench.py scaffold --out /app/work/setup.schema.json
-```
+### 3.1 读实际输入，建立任务清单
 
-### 第 2 步：定实体、连接、步骤与流向（科学判断，模型做）
+1. 读取完整 `case.json`、`task.md`，列出 `output_contract` 的**每个原始字段名**。
+2. 枚举并读取实际材料。PDF 用真实 PDF 文本抽取，不能假定存在预抽取答案层。
+3. 区分任务要求与科学事实。纯布局/导出指令可引用 `task.md`；科研实体和数值应引用原始科研材料。
+4. 若已有可编辑 SVG 且任务要求“在原图上修改”，优先 `edit`，不要重画后冒充保留原源文件。
 
-**apparatus 模式**产出：`components[]`（`id/label/kind/ports/source`）与 `links[]`（`from/to/from_port/to_port/flow/direction/source`），`flow` ∈ material|energy|info，方向显式（forward|bidirectional）。
+### 3.2 建立逐字来源注册表
 
-**route 模式**产出：`steps[]`（`id/label/order/stage/source`，编号与正文顺序逐条对照）与 `step_links[]`（`type` ∈ sequence|branch|merge|recycle|waste）与 `milestones[]`。
-
-**不补造材料里不存在的部件、接口、步骤、流向。**
-
-### 第 3 步：渲染（可编辑源文件 + 导出件）
-
-```bash
-python3 scripts/setup_workbench.py render /app/work/setup_spec.json --out-prefix /app/output/setup
-```
-
-apparatus 按水平流向布部件+端口（材料实线、能量虚线、信息点线）；route 按编号纵向布步骤，回流用弧线、里程碑用菱形。产出 `setup.svg`（可编辑）+ `setup.png`（300dpi）+ `setup.pdf`（字体嵌入）。
-
-### 第 4 步：校验 + 来源映射
-
-```bash
-python3 scripts/setup_workbench.py validate /app/work/setup_spec.json --out /app/work/validate.json
-python3 scripts/setup_workbench.py map /app/work/setup_spec.json --out /app/output/mapping.json
-```
-
-处理 `component_sources/link_validity/legend_consistency`（装置）或 `step_sources/step_order/step_link_validity/milestones/legend_consistency`（路线）。
-
-### 第 5 步：组装交付
-
-`result.json` 骨架（字段名以 `output_contract` 为准，下面示意）：
+每个关键节点、边、里程碑、数据映射和编辑操作都引用 `sources[].id`：
 
 ```json
 {
-  "case_id": "<来自 case.json>",
-  "<output_contract 每个字段>": "...",
-  "status": "success | partial | failed | unjudgeable",
-  "sources": ["pump1.out→reactor.in(material) ← methods_para3", "步骤4 回流到步骤2 ← methods_para4"],
-  "uncertainty": ["pH sensor 读数回路方向未写明，按 info 流向标注并待确认"],
-  "changes": ["步骤编号与正文对齐；回流用弧线区分主序列"]
+  "id": "S1",
+  "file": "methods.pdf",
+  "page": 3,
+  "quote": "verbatim text copied from the selected page",
+  "locator": {"lines": [8, 11]},
+  "version": "<optional actual SHA-256>"
 }
 ```
 
----
+- `file` 必须位于 `/input` 内；文本/CSV/JSON/PDF 均读取真实字节并计算 SHA-256。
+- `quote` 是所选页/行/JSON 字符串中的逐字片段；匹配仅规范化空白，不做语义近似匹配。
+- `page` 为 1 起始页码；`locator.lines` 为 1 起始闭区间；JSON 字符串可用 `json_pointer`。
+- 一处证据不足时可写 `source_ids: ["S1", "S2"]` 代替单个 `source`。
+- 找不到原文、页码越界、声明哈希不符都会使结果 `partial`，不能仍写成已核验。
+- 对科学关系存在两种解释时，不选择“看起来合理”的一种硬画；写入 `uncertainty`，必要时设置 `unjudgeable`。
 
-## 5. 异常处理
-
-| 情况 | 处置 |
-|-|-|
-| 部件参数/接口缺失 | 标 `uncertainty`，不凭空补接口 |
-| 工艺描述歧义 / 接口冲突 | `link_validity` 标出，不臆造连接 |
-| 步骤编号错位 | `step_order` 标出，改到与正文一致 |
-| 流向反向 / 断头箭头 | 强制显式 direction，不画无方向连接 |
-| 画布溢出 / 元素过多 | 分图或缩小，保留源文件 |
-| 导出失败 | 保留 `setup.svg`，`partial` + 原因 |
-
----
-
-## 6. 最小调用示例（示意）
-
-> 以下为**示意输入输出，非正式案例结果**。
-
-```bash
-python3 scripts/setup_workbench.py scaffold --out setup.schema.json
-python3 scripts/setup_workbench.py render setup_spec.json --out-prefix setup
-python3 scripts/setup_workbench.py validate setup_spec.json --out validate.json
-python3 scripts/setup_workbench.py map setup_spec.json --out mapping.json
-```
-
-示意 `setup_spec.json`（节选，apparatus）：
+### 3.3 写 apparatus 规格
 
 ```json
-{"mode": "apparatus",
- "components": [{"id": "pump1", "label": "Peristaltic pump", "kind": "pump", "ports": ["in", "out"], "source": "methods_para2"}],
- "links": [{"from": "pump1", "to": "reactor", "from_port": "out", "to_port": "in", "flow": "material", "direction": "forward", "source": "methods_para3"}]}
+{
+  "schema_version": "setup-workbench/2.0",
+  "mode": "apparatus",
+  "title": "<figure title>",
+  "sources": [{"id": "S1", "file": "methods.md", "quote": "<verbatim evidence>"}],
+  "components": [
+    {
+      "id": "pump1",
+      "label": "<source-aligned display name>",
+      "kind": "pump",
+      "ports": [
+        {"id": "in", "side": "left"},
+        {"id": "out", "side": "right"}
+      ],
+      "source": "S1"
+    }
+  ],
+  "links": [
+    {
+      "id": "feed1",
+      "from": "pump1",
+      "from_port": "out",
+      "to": "reactor1",
+      "to_port": "in",
+      "flow": "material",
+      "direction": "forward",
+      "source": "S1"
+    }
+  ]
+}
 ```
 
-示意 `render` 输出：`setup.svg`（含 `<text>Peristaltic pump</text>` 与 `layer-component/port/link/legend` 图层）、`setup.png`、`setup.pdf`。
+规则：
 
----
+- 同类实体用稳定唯一 ID 区分；显示名忠实于材料。
+- 连接必须落在**已声明的命名端口**，`flow ∈ material|energy|info`，`direction ∈ forward|bidirectional`。
+- 端口可声明 `left/right/top/bottom`；`auto` 仅控制几何方位，不创造科学接口。
+- 装置回路需在回边声明 `role: "recycle"`；其他非回流成环会报错。
+- 不用孤立箭头表达未知连接，不让渲染器静默丢弃无效边；无效边会进入检查和不确定性。
 
-## 7. 自述局限（诚实边界）
+### 3.4 写 route 规格
 
-- 部件/步骤抽取、接口对齐与流向判断由模型完成，脚本只做确定性绘图、分层 SVG、导出与结构校验；
-- 装置布局为水平等距流、路线为纵向编号流，复杂拓扑需模型给坐标；
-- 校验只做结构检查（来源、端口、编号、方向、图例），不判断方案本身是否合理；
-- 可编辑性以 SVG 真实 `<text>` 与分组 id 保证，PDF 字体嵌入依赖运行时字体。
+```json
+{
+  "schema_version": "setup-workbench/2.0",
+  "mode": "route",
+  "title": "<route title>",
+  "sources": [{"id": "R1", "file": "protocol.txt", "quote": "<verbatim evidence>"}],
+  "steps": [
+    {"id": "prepare", "label": "<step>", "order": 1, "stage": "Preparation", "source": "R1"},
+    {"id": "assay", "label": "<step>", "order": 2, "stage": "Assay", "source": "R1"}
+  ],
+  "step_links": [
+    {"id": "e1", "from": "prepare", "to": "assay", "type": "sequence", "source": "R1"}
+  ],
+  "milestones": [
+    {"id": "m1", "at": "assay", "label": "<source-bound milestone>", "source": "R1"}
+  ]
+}
+```
+
+- `order` 为正整数且唯一，由模型与正文逐条对齐；并行步骤也使用不同编号。
+- 边型为 `sequence/branch/merge/recycle/waste`。除 `recycle` 外必须推进顺序；回流必须回到较早顺序。
+- `waste` 的终点也必须是已声明、有来源的步骤/终端节点，不能指向虚构 ID。
+- 阶段用文字和一致配色冗余编码；实际使用的边型自动生成图例，里程碑用菱形。
+
+### 3.5 显式映射源数据，不凭颜色猜数值
+
+可选 `data_mappings[]`：
+
+```json
+{
+  "id": "flow-value",
+  "target": "feed1",
+  "channel": "edge_label",
+  "name": "Flow",
+  "value": 25,
+  "unit": "mL/min",
+  "source": "S2"
+}
+```
+
+| channel | 用途与约束 |
+|-|-|
+| `label` | 向节点标签追加源值 |
+| `edge_label` | 向边标签追加源值 |
+| `node_color` | 用 `value` 表示源类别，并显式给 `color: "#RRGGBB"`；颜色不是数值大小 |
+| `stroke_width` | 数值源值映射到线宽；必须给数值 `scale.domain_min/domain_max/min/max`，否则只记录源值并保持默认线宽 |
+
+**值与单位必须出现在该数据映射自己引用的已核验 quote 中。** 仅仅引用一个真实文件但画上无关数值会失败。脚本不做未声明的单位换算或统计计算。
+
+### 3.6 布局与可编辑源
+
+```json
+"layout": {
+  "width": 12.0,
+  "height": 7.5,
+  "dpi": 300,
+  "auto_expand": true,
+  "node_width": 2.05,
+  "node_height": 0.88,
+  "positions": {"optional_node": {"x": 3.0, "y": 4.0}}
+}
+```
+
+- 默认按拓扑层级从左到右布局，而不是把所有装置等距排在一条线上或把路线仅纵向罗列。
+- 回流从自动层级中剔除并画弧；分支/合流保留真实拓扑。
+- 可用 `positions` 指定画布坐标；加 `normalized: true` 时 x/y 为 0–1 比例。
+- 检查节点边界、节点重叠、**实际文字像素边界**、节点内标签适配、画布溢出及未渲染边。
+- SVG 保留真实 `<text>`、稳定元素 ID 和 `layer-component/port/link/step/milestone/legend` 等语义层。
+
+### 3.7 已有 SVG 的来源保留编辑
+
+`mode: "edit"` 示例：
+
+```json
+{
+  "schema_version": "setup-workbench/2.0",
+  "mode": "edit",
+  "source_svg": "original.svg",
+  "atomic": true,
+  "sources": [{"id": "T1", "file": "task.md", "quote": "<verbatim requested edit>"}],
+  "operations": [
+    {"id": "o1", "op": "set_text", "target": "labelA", "expected": "Old", "value": "New", "source": "T1"},
+    {"id": "o2", "op": "set_attribute", "target": "boxA", "name": "fill", "expected": "#eeeeee", "value": "#ddeeff", "source": "T1"},
+    {"id": "o3", "op": "set_style", "target": "boxA", "name": "stroke", "value": "#112233", "source": "T1"},
+    {"id": "o4", "op": "move", "target": "labelA", "dx": 5, "dy": -2, "source": "T1"}
+  ]
+}
+```
+
+- `target` 是原 SVG 中唯一 XML `id`；`expected` 防止基于过期版本误改。
+- `atomic: true` 时任一前置条件失败即全部回滚。
+- 保存源/输出 SHA-256、实际操作、保留 ID 检查和非目标 XML 直接内容检查。XML 格式化可变化，但不能谎称字节完全不变。
+- `set_text` 对含多个/嵌套文本子节点的目标会拒绝，须指定唯一叶子文本，避免隐式重写整组。
+- 当前不保证 Office/PPTX 原位编辑，也不隐式增删任意 SVG 子树；超出能力时明确 `partial`，不要改口称已保留来源。
+
+### 3.8 每案例只运行一条主命令
+
+```bash
+python3 /skills/weekly-skill/scripts/setup_workbench.py run \
+  --case /input/case.json \
+  --task /input/task.md \
+  --spec /app/work/setup_spec.json \
+  --input-root /input \
+  --work-dir /app/work \
+  --out-dir /app/output
+```
+
+该命令依次执行：实际输入快照与哈希 → 来源匹配 → 结构/拓扑/数据校验 → 映射 → 布图与渲染或源保留编辑 → SVG/PNG/PDF 检查 → 契约组装。失败时也尽量保留已生成图稿并写诚实 `result.json`。
+
+退出码：`0=success`、`3=partial`、`4=unjudgeable`、`2=failed`。非零退出后仍须读取 `/app/output/result.json`，不能仅凭退出码补写失败原因。
+
+### 3.9 填全原始 output_contract
+
+自动覆盖常见可编辑源、导出件、来源、映射、修改、检查和不确定性字段。案例特有字段放入：
+
+```json
+"contract_values": {
+  "<exact output_contract key>": "<model-written, case-specific honest value>"
+}
+```
+
+`case_id/status/sources/validation/export_checks/changes` 等计算字段由实际运行生成，不能用 `contract_values` 冒充。未映射字段仍保留原键、值为 `null`，列入 `output_contract_coverage.unmapped` 并使状态为 `partial`。
+
+## 4. 输出与真实检查
+
+| 文件 | 内容 |
+|-|-|
+| `setup.svg` | 新建分层可编辑 SVG，或保留未指定内容的编辑后 SVG |
+| `setup.png` | 实际栅格导出；默认 300 dpi |
+| `setup.pdf` | 实际 PDF；新建图由同一 Matplotlib 图导出 |
+| `setup_spec.json` | 实际使用的规格快照 |
+| `mapping.json` | 节点、端口、边、里程碑、数据值到逐字来源/哈希的映射 |
+| `validation.json` | 来源、ID、端口、顺序、环、图例、布局、源保留等检查 |
+| `render_report.json` | 实际坐标、端口几何、字体、跳过边、编辑操作和每次导出尝试 |
+| `export_checks.json` | XML 解析、文本清单、PNG 解码/非空/像素尺寸、PDF 打开/页尺寸/字体嵌入及 PDF 重渲染检查 |
+| `source_manifest.json` | 实际输入文件与注册来源哈希 |
+| `changes.json` | 实际变更、编辑操作、源保留结果与人工确认状态 |
+| `result.json` | `case_id`、全部契约字段、状态、来源、不确定性、实际变更和检查 |
+
+检查不是“文件存在即通过”：
+
+- SVG 必须能 XML 解析、ID 唯一、有画布信息；新建图还必须有可编辑文本。
+- PNG 必须解码、非空且尺寸符合声明；不能读取像素时不能称完整验证。
+- PDF 用 `pdfinfo` 打开、`pdffonts` 检查实际嵌入字体，并在有 `pdftoppm` 时重渲染首页检查非空。
+- 自动选择能覆盖实际文字的字体；缺字、字体未嵌入、导出转换失败均保留 SVG 并标 `partial`。
+
+## 5. 模型最终复核（不可省略）
+
+1. 打开实际 `setup.png`，同时查看 PDF 重渲染预览；检查箭头、文字遮挡、图例、分支/合流和回流，不只看 JSON。
+2. 对照 `mapping.json` 逐条审问：这个实体/连接/步骤/数值是否真由该 quote 支持？方向是否由模型读对？
+3. 对编辑任务比较源保留记录与任务范围，确认未把原子回滚写成已修改。
+4. 读取 `result.json` 的全部原始契约字段；修复未映射、缺字、导出失败和布局错误后重跑同一命令。
+5. 科学正确性由上述模型复核决定，不能从 `validation.pass` 或导出通过推断。
+
+## 6. 异常分类与处置
+
+| 情况 | 状态与处置 |
+|-|-|
+| 文件/字段缺失 | 保留缺失事实；能画其余部分则 `partial`，无法形成任务结果则 `failed` |
+| 关系歧义、材料互相冲突 | 不擅自补边；说明冲突，无法可靠判断时 `unjudgeable` |
+| quote/页码/行号/哈希不符 | `partial`；回到实际材料修正引用，不伪称来源通过 |
+| 未知端口、重复 ID、非回流环、顺序倒置 | 明确检查项；无效边列入 `skipped_edges`，不静默成功 |
+| 数值不在自己的 quote 中 | `partial`；回查源数据，不做无依据替换 |
+| 文字/节点溢出、重叠 | 调整拓扑/画布/坐标后重跑；不以缩小到不可读作为唯一办法 |
+| 字体缺失、PNG/PDF 失败 | 保留可编辑 SVG，记录真实错误并 `partial` |
+| 编辑 expected 不匹配 | 原子回滚或按声明保留部分操作；清楚记录，禁止写成全部完成 |
+| 工具/依赖异常 | `failed` 或保留图稿后的 `partial`，写实际异常类型和信息 |
+
+## 7. 依赖与限制
+
+- Python 3.8+；新建图需要 Matplotlib。
+- PDF 来源抽取需要 `pypdf` 或 Poppler `pdftotext`。
+- 完整导出检查需要 Pillow 与 Poppler `pdfinfo/pdffonts/pdftoppm`；缺失时不会声称完整通过。
+- 外部 SVG 编辑后的 PNG/PDF 转换依次尝试 CairoSVG、Inkscape、rsvg-convert、ImageMagick；记录实际命令/返回码。没有可用转换器时仅保留 SVG 并 `partial`。
+- 脚本只做确定性结构与文件检查；科研实体抽取、接口语义、流向、正文顺序、阶段划分和最终科学复核仍由模型完成。
+- 复杂图可能仍需模型给显式坐标或拆图。不能用一份静态模板替代对实际材料的判断。
+
+完整字段说明、最小可运行示意和维护自查见 `README.md`。

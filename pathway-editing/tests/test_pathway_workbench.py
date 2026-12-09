@@ -19,7 +19,7 @@ SPEC.loader.exec_module(WORKBENCH)
 
 class PathwayWorkbenchTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="pathway-v4-test-")
+        self.temp = tempfile.TemporaryDirectory(prefix="pathway-v5-test-")
         self.root = Path(self.temp.name)
         self.input = self.root / "input"
         self.input.mkdir()
@@ -119,9 +119,11 @@ class PathwayWorkbenchTests(unittest.TestCase):
         output = self.root / "generated"
         first = WORKBENCH.run_pipeline(self.generated_spec(), str(case_path), str(output), str(self.input),
                                        str(self.root / "work"), task_path=None)
-        self.assertEqual(first["status"], "partial")
+        self.assertEqual(first["status"], "success")
         self.assertFalse(first["visual_review_pass"])
         result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["visual_review"]["status"], "not_provided")
+        self.assertIn("technical", result["status_scope"])
         self.assertTrue(result["export_checks"]["pass"], result["export_checks"])
         self.assertTrue(result["validation_pass"])
         self.assertEqual(result["source_summary"]["verified"], 1)
@@ -148,14 +150,19 @@ class PathwayWorkbenchTests(unittest.TestCase):
         self.assertEqual(third["status"], "partial")
         self.assertFalse(third["visual_review_pass"])
 
-    def test_missing_and_unverified_sources_do_not_pass(self):
+    def test_advisory_sources_complete_and_strict_sources_fail(self):
         spec = self.generated_spec()
         spec["entities"][0]["source"] = "unregistered-label"
         binder = WORKBENCH.SourceBinder(spec, self.input)
         validation = WORKBENCH.build_validate(spec, binder)
-        self.assertFalse(validation["pass"])
+        self.assertTrue(validation["pass"])
+        self.assertFalse(validation["all_used_sources_verified"])
         source_check = next(x for x in validation["checks"] if x["name"] == "source_binding")
+        self.assertEqual(source_check["severity"], "warning")
         self.assertIn("unregistered-label", source_check["items"])
+        strict = copy.deepcopy(spec)
+        strict["source_policy"] = "strict"
+        self.assertFalse(WORKBENCH.build_validate(strict, WORKBENCH.SourceBinder(strict, self.input))["pass"])
         mapping = WORKBENCH.build_mapping(spec, binder)
         self.assertEqual(mapping["entities"][0]["source_bindings"][0]["status"], "missing")
         case_path = self.root / "missing-source-case.json"
@@ -163,16 +170,19 @@ class PathwayWorkbenchTests(unittest.TestCase):
         missing_output = self.root / "missing-source-run"
         missing_run = WORKBENCH.run_pipeline(spec, str(case_path), str(missing_output), str(self.input),
                                               str(self.root / "missing-source-work"))
-        self.assertEqual(missing_run["status"], "partial")
+        self.assertEqual(missing_run["status"], "success")
         missing_result = json.loads((missing_output / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(missing_result["source_summary"]["missing"], 1)
-        self.assertFalse(missing_result["validation_pass"])
+        self.assertTrue(missing_result["validation_pass"])
+        self.assertTrue(any("missing source" in x.lower() for x in missing_result["uncertainty"]))
 
         wrong = self.generated_spec()
         wrong["sources"][0]["quote"] = "This sentence is absent."
         wrong_validation = WORKBENCH.build_validate(wrong, WORKBENCH.SourceBinder(wrong, self.input))
-        self.assertFalse(wrong_validation["pass"])
+        self.assertTrue(wrong_validation["pass"])
         self.assertEqual(wrong_validation["source_states"]["unverified"], ["S1"])
+        wrong["source_policy"] = "strict"
+        self.assertFalse(WORKBENCH.build_validate(wrong, WORKBENCH.SourceBinder(wrong, self.input))["pass"])
 
         absent = self.generated_spec()
         absent["sources"][0]["file"] = "absent.txt"
@@ -182,9 +192,12 @@ class PathwayWorkbenchTests(unittest.TestCase):
         bad_value = self.generated_spec()
         bad_value["data_encoding"][0]["value"] = 99.0
         value_validation = WORKBENCH.build_validate(bad_value, WORKBENCH.SourceBinder(bad_value, self.input))
-        self.assertFalse(value_validation["pass"])
+        self.assertTrue(value_validation["pass"])
         value_check = next(x for x in value_validation["checks"] if x["name"] == "data_value_binding")
-        self.assertFalse(value_check["pass"])
+        self.assertEqual(value_check["severity"], "warning")
+        self.assertIn("99.0", value_check["items"][0])
+        bad_value["source_policy"] = "strict"
+        self.assertFalse(WORKBENCH.build_validate(bad_value, WORKBENCH.SourceBinder(bad_value, self.input))["pass"])
 
     def edit_spec(self):
         svg = """<?xml version="1.0" encoding="UTF-8"?>
@@ -263,6 +276,7 @@ class PathwayWorkbenchTests(unittest.TestCase):
         self.assertEqual(WORKBENCH.sha256_bytes(original_bytes), WORKBENCH.sha256_file(self.input / "supplied.svg"))
 
         unsupported = self.edit_spec()
+        unsupported["source_policy"] = "strict"
         unsupported["operations"][0]["value"] = "UnsourcedName"
         unsupported_output = self.root / "unsupported-edit" / "pathway.svg"
         unsupported_binder = WORKBENCH.SourceBinder(unsupported, self.input)
@@ -281,7 +295,7 @@ class PathwayWorkbenchTests(unittest.TestCase):
         case_path.write_text(json.dumps(case), encoding="utf-8")
         output = self.root / "edit-run"
         summary = WORKBENCH.run_pipeline(spec, str(case_path), str(output), str(self.input), str(self.root / "edit-run-work"))
-        self.assertEqual(summary["status"], "partial")  # visual review intentionally not supplied
+        self.assertEqual(summary["status"], "success")  # absent optional visual review does not block completion
         history = json.loads((output / "changes.json").read_text(encoding="utf-8"))
         self.assertEqual(len(history["edit_operations"]), 2)
         self.assertTrue(history["source_preservation"]["pass"])
@@ -304,6 +318,128 @@ class PathwayWorkbenchTests(unittest.TestCase):
         failed_result = json.loads((failed_output / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(failed_result["case_id"], "synthetic-edit")
         self.assertTrue(failed_result["output_contract_coverage"]["all_fields_present"])
+
+    def test_semantic_types_rankdir_accessibility_and_editable_dot(self):
+        spec = self.generated_spec()
+        spec["map_language"] = "af"
+        spec["legend"] = []  # renderer must generate it from actual relations
+        spec["entities"][1]["kind"] = "activity"
+        spec["relations"].append({"from": "receptor", "to": "kinase", "type": "necessary_stimulation",
+                                   "direction": "forward", "evidence_strength": "uncertain", "source": "S1"})
+        spec["layout"].update({"width": 6, "height": 5, "dpi": 90, "splines": "polyline"})
+        for rankdir in WORKBENCH.RANKDIRECTIONS:
+            spec["layout"]["rankdir"] = rankdir
+            prefix = self.root / ("semantic-" + rankdir) / "pathway"
+            report = WORKBENCH.build_render(spec, str(prefix))
+            self.assertEqual(report["semantic_profile"]["language"], "activity_flow")
+            self.assertFalse(report["semantic_profile"]["sbgn_compliance_claimed"])
+            self.assertTrue(report["export_checks"]["svg_accessible_name"])
+            positions = report["layout_positions"]
+            if rankdir == "LR":
+                self.assertLess(positions["receptor"][0], positions["kinase"][0])
+            elif rankdir == "RL":
+                self.assertGreater(positions["receptor"][0], positions["kinase"][0])
+            elif rankdir == "TB":
+                self.assertGreater(positions["receptor"][1], positions["kinase"][1])
+            else:
+                self.assertLess(positions["receptor"][1], positions["kinase"][1])
+            root = ET.parse(str(prefix) + ".svg").getroot()
+            self.assertEqual(root.attrib["role"], "img")
+            self.assertEqual(root.attrib["data-map-language"], "activity_flow")
+            self.assertEqual(root.attrib["data-sbgn-compliance"], "not-claimed")
+            titles = [e for e in root.iter() if e.tag.endswith("title")]
+            descriptions = [e for e in root.iter() if e.tag.endswith("desc")]
+            self.assertTrue(any(e.text == "Synthetic pathway" for e in titles))
+            self.assertTrue(any("2 entities and 2 relations" in (e.text or "") for e in descriptions))
+            kinds = {e.attrib.get("data-entity-id"): e.attrib.get("data-kind") for e in root.iter()
+                     if e.attrib.get("data-entity-id")}
+            self.assertEqual(kinds["kinase"], "activity")
+            dot = (Path(str(prefix) + ".dot")).read_text(encoding="utf-8")
+            self.assertIn("rankdir=" + rankdir, dot)
+            self.assertIn('splines="polyline"', dot)
+            self.assertIn("not validated SBGN", dot)
+        for value in (0.0, 0.25, 0.5, 0.75, 1.0):
+            face = WORKBENCH.plt.cm.viridis(value)
+            label = WORKBENCH._label_color(face)
+            rgb = (0, 0, 0) if label == "#000000" else (1, 1, 1)
+            self.assertGreaterEqual(WORKBENCH.contrast_ratio(rgb, face), 4.5)
+        if shutil.which("dot"):
+            proc = subprocess.run([shutil.which("dot"), "-Tsvg", str(prefix) + ".dot", "-o", str(self.root / "dot-check.svg")],
+                                  capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+
+    def test_v3_json_spec_edit_and_cli_compatibility(self):
+        spec = self.generated_spec()
+        edits = {"operations": [
+            {"op": "update_entity", "id": "kinase", "fields": {"kind": "protein", "label": "KinaseEdited"},
+             "reason": "synthetic label edit"},
+            {"op": "update_relation", "from": "receptor", "to": "kinase", "type": "activation",
+             "fields": {"evidence_strength": "uncertain"}, "reason": "synthetic evidence edit"},
+            {"op": "update_layout", "fields": {"rankdir": "TB", "splines": "ortho"}, "reason": "synthetic layout edit"},
+        ]}
+        edited, report = WORKBENCH.edit_spec(spec, edits)
+        self.assertIsNot(edited, spec)
+        self.assertEqual(spec["entities"][1]["label"], "Kinase")
+        self.assertEqual(edited["entities"][1]["label"], "KinaseEdited")
+        self.assertEqual(len(edited["edit_history"]), 3)
+        self.assertTrue(report["validation"]["pass"])
+        self.assertEqual(edited["layout"]["rankdir"], "TB")
+        base_path = self.root / "v3-base.json"
+        edits_path = self.root / "v3-edits.json"
+        out_path = self.root / "v3-edited.json"
+        base_path.write_text(json.dumps(spec), encoding="utf-8")
+        edits_path.write_text(json.dumps(edits), encoding="utf-8")
+        proc = subprocess.run([sys.executable, str(MODULE_PATH), "edit", str(base_path), str(edits_path),
+                               "--out", str(out_path)], capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stdout.decode() + proc.stderr.decode())
+        cli_edited = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertIn("entities", cli_edited)
+        self.assertEqual(len(cli_edited["edit_history"]), 3)
+        rendered = WORKBENCH.build_render(cli_edited, str(self.root / "v3-edited-render" / "pathway"))
+        inspection = WORKBENCH.inspect_svg(self.root / "v3-edited-render" / "pathway.svg")
+        self.assertIn("KinaseEdited", inspection["text_inventory"])
+        self.assertEqual(rendered["canvas"]["rankdir"], "TB")
+        self.assertEqual(rendered["canvas"]["splines"], "ortho")
+
+    def test_advisory_svg_edit_applies_with_visible_evidence_warnings(self):
+        spec = self.edit_spec()
+        spec["sources"] = []
+        for operation in spec["operations"]:
+            operation.pop("source", None)
+        original_hash = WORKBENCH.sha256_file(self.input / "supplied.svg")
+        output = self.root / "advisory-edit" / "pathway.svg"
+        binder = WORKBENCH.SourceBinder(spec, self.input)
+        binder.verify_all()
+        report = WORKBENCH.edit_svg(spec, binder, output)
+        self.assertTrue(report["success"], report)
+        self.assertTrue(report["source_warnings"])
+        self.assertEqual(WORKBENCH.sha256_file(self.input / "supplied.svg"), original_hash)
+        root = ET.parse(str(output)).getroot()
+        labels = {e.attrib.get("id"): e.text for e in root.iter() if e.tag.endswith("text")}
+        self.assertEqual(labels["label_a"], "NewName")
+        strict = copy.deepcopy(spec)
+        strict["source_policy"] = "strict"
+        strict_output = self.root / "advisory-strict" / "pathway.svg"
+        strict_report = WORKBENCH.edit_svg(strict, WORKBENCH.SourceBinder(strict, self.input), strict_output)
+        self.assertFalse(strict_report["success"])
+        self.assertTrue(strict_report["atomic_rollback"])
+        self.assertFalse(strict_output.exists())
+
+    def test_dynamic_legend_and_mixed_units_are_not_misrepresented(self):
+        spec = self.generated_spec()
+        spec["legend"] = []
+        spec["data_encoding"].append({"entity": "receptor", "metric": "confidence", "value": 0.9,
+                                       "unit": "probability", "source": "S1"})
+        validation = WORKBENCH.build_validate(spec, WORKBENCH.SourceBinder(spec, self.input))
+        self.assertTrue(validation["pass"])
+        legend_check = next(x for x in validation["checks"] if x["name"] == "legend_consistency")
+        self.assertEqual(legend_check["severity"], "info")
+        report = WORKBENCH.build_render(spec, str(self.root / "mixed" / "pathway"))
+        self.assertEqual(len(report["excluded_encodings"]), 1)
+        self.assertEqual(report["excluded_encodings"][0]["metric"], "confidence")
+        self.assertTrue(report["colorbar"]["single_value"])
+        self.assertEqual(report["colorbar"]["vmin"], 2.5)
+        self.assertIn("legend", report["svg_layers"])
 
     def test_cli_failure_still_writes_contract_result(self):
         bad_spec = self.root / "bad.json"

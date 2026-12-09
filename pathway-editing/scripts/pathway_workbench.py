@@ -279,7 +279,8 @@ def _draw_relation(ax, r, pos, mutual):
         length = max(math.hypot(dx, dy), 1e-6)
         ax.text(mx - dy / length * 0.13, my + dx / length * 0.13, label,
                 ha="center", va="center", fontsize=6.5, color=spec["color"],
-                fontweight="bold", gid="layer-relation")
+                fontweight="bold", bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.75, "pad": 0.15},
+                gid="layer-relation")
 
 
 def _label_color(face_color: Any) -> str:
@@ -341,8 +342,10 @@ def build_render(spec: Dict[str, Any], out_prefix: str) -> Dict[str, Any]:
     handles = []
     for rel_type in used:
         rs = REL_SPEC[rel_type]
-        handles.append(Line2D([0], [0], color=rs["color"], lw=1.5,
-                              linestyle=rs.get("linestyle", "-"), marker=None,
+        marker = "|" if rel_type == "inhibition" else (">" if rs["directed"] else None)
+        handles.append(Line2D([0, 1], [0, 0], color=rs["color"], lw=1.5,
+                              linestyle=rs.get("linestyle", "-"), marker=marker, markevery=[1],
+                              markersize=7, markeredgewidth=1.5, markerfacecolor=rs["color"],
                               label=custom.get(rel_type) or rel_type))
     if handles:
         leg = ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.02, 1.0),

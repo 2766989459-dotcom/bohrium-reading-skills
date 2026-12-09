@@ -2,40 +2,31 @@
 
 ## 好任务
 
-学术 PPT 的真实难点是把连续论文叙述重排成有主线的页级表达，同时不丢失证据、模板和版本边界。常见失败包括整段搬入页面、数字和单位凭印象改写、占位图或臆造曲线替代原图、备注重复页面、改一页破坏母版、导出后文字/图片裁切，以及多轮修改后无法确认交付版。
-
-本题值得做成工具化 Skill，因为这些问题可以被拆开处理：模型做实际论文阅读和科学判断；确定性程序做 PPTX 编辑、来源结构、模板 hash、真实导出和结果合同。最终既要“能讲”，也要让第三方从页级证据、源文件、diff、实际预览和运行记录独立复核。
+学术 PPT 不只是把论文段落搬进文本框。实际任务同时要求：每页形成可讲的断言、数字和图表能回到来源、原图/重绘/示意图不混淆、备注提供新增信息、既有模板不被破坏、屏幕阅读器能导航、导出后没有字体/裁切问题，以及多轮修改可恢复。常见失败包括主题短语代替页主张、重复标题、图片只有文件名而没有视觉描述、阅读顺序混乱、低对比度、用新建 deck 冒充模板，以及旧 PDF/PNG 被当成本次成功预览。因此需要生成与编辑并重、证据与可访问性可检查的工具化 Skill。
 
 ## 好作品
 
-本作品由 `SKILL.md`、`scripts/ppt_workbench.py` 和合成回归测试组成，支持两种模式：
+本版恢复并保留 v2 的稳健核心：真实材料驱动、页级证据、视觉绑定、独立备注、原包局部编辑、master/layout/theme 哈希和逐页 diff。在此基础上选择性增加：
 
-- **新建**：从论文/材料写 deck spec，生成独立标题、正文、视觉栏、图注、来源页脚和演讲备注；真实 PNG/JPEG 按原始宽高比插入。
-- **保模板编辑**：在实际起始 PPTX 上按 shape 精确替换/填槽、写备注、插图，并显式复制、删除、移动页面；源文件 SHA-256 及 master/layout/theme hash 不一致就停止，不用新文件冒充模板。
+- `validate/map`：唯一句式页断言、同页 claim/evidence 绑定、图片 alt 规格提示；断言和密度是 warning，不扩张为僵硬科学门禁；
+- `inspect/edit`：页级 layout/master 解析，`expected_sha256` optimistic lock，`set_text/set_alt_text/set_reading_order`，图片 alt 与来源记录，继续保留实际模板和备注；
+- `audit`：确定性的实际 PPTX 标题/alt/阅读顺序代理/纯色对比度报告，明确其不是完整 WCAG 或 PowerPoint UI 认证；
+- `render`：隔离 LibreOffice 转换、PDF magic 与页数验证、逐页 PNG 签名/尺寸验证和 stale preview 清理；
+- `case/result`：保留原始 `output_contract` 的每个字段、原子结果、真实 sources/artifacts/changes/uncertainty，以及成功/部分/失败的清楚边界。
 
-两种模式统一使用一条 `case` 命令。流水线先写 partial `result.json`，再生成可编辑 deck、mapping、manifest、diff，调用 LibreOffice/pdfinfo/pdftoppm 产出真实 PDF/PNG，检查几何、文本容量、PDF 标题和 spec/成品一致性。Agent 逐页查看 PNG 后提供带当前图片 hash 的 review；最后原子写完整 `result.json`。
+没有保留 v3 的“未提交逐页机器可读 review 就全部 partial”门控。实际 PNG 复核仍是必需工作流程，但作为 Agent 判断与记录，而不是让所有技术正常的运行自动降级。可访问性发现默认是可见 warning；只有任务明确选择 `--strict-accessibility` 时才成为状态门禁。
 
-页级记录包括 claims 与 evidence_ids、实际 source/locator/quote/verification、视觉类别及图片 hash、重绘数据来源和映射、独立备注及 uncertainty。缺数据时不反推，原图/重绘/示意图不混淆。未核实来源、缺失材料、渲染失败、视觉问题和合同缺字段都会保留明确原因和 partial/failed 状态。
-
-输出至少包括：
-
-- `deck.pptx`、`deck.pdf`、`deck-N.png`；
-- `mapping.json`、`manifest.json`、`base_manifest.json`（编辑模式）、`diff.json`；
-- `validation.json`、`layout.json`、`render.json`、`review.json`（提供复核时）、`run_report.json`；
-- 含原始 `output_contract` 全部字段、case_id、sources、uncertainty、changes、artifacts 和 missing_output_fields 的 `result.json`。
-
-依赖、参数、操作顺序、review 格式、最小示例、已知限制及异常处置见 `SKILL.md`；快速使用见 `README.md`。提交包只有 UTF-8 文本资源，运行时才生成二进制交付物。
+模型负责科学内容、断言与视觉复核，脚本负责可复跑的 OOXML 和产物验证。官方 Microsoft/Open XML/W3C 来源及句式标题研究的**确切应用**、证据边界和 search-text-only limitation 统一记录在 `REFERENCES.md`。
 
 ## 好效果
 
-本次修订针对旧版的可执行缺口增加了实际能力，而非仅增加说明：
+增益由可检查产物而非自述体现：
 
-1. 从分散命令升级为可复跑 case pipeline，并保证异常时也留下合同完整的结构化结果。
-2. 从“每页 type/ref/source”升级为 claim 级绑定、精确定位、核实状态、页级不确定性和图片 hash。
-3. 从标题与要点挤在同一文本框升级为独立版式区域、真实图片直接插入及纵横比保护。
-4. 从固定页数的局部编辑升级为显式结构编辑，同时保持模板部件 byte-identical。
-5. 从可能缺 PNG/接受旧输出升级为本次真实 PDF/PNG、页数一致性、命令/字体/hash 记录及逐页 review 门禁。
+1. **主张可讲且可追溯**：唯一标题、页级断言、来源定位和 claim 绑定共同进入 mapping；标题风格启发式不冒充事实验证。
+2. **视觉内容更可导航**：图片有实际 alt 描述；阅读顺序可显式重排并输出代理记录；可解析文本对比度低于阈值会被定位到页和 shape。
+3. **模板不被误改**：起始文件及模板哈希防冲突，编辑保留页级 layout/master 和演讲备注；复杂对象不静默重建。
+4. **版本可恢复**：文本、备注、图片和模板差异逐页记录，可回退到实际保存的上一版。
+5. **导出结果真实**：只有当前 PPTX 产生的完整 PDF/PNG 才进入结果；失败转换不能复用 stale 文件。
+6. **状态诚实而可用**：合同字段完整，正常成功不再因缺少机器 review attestation 被一律降为 partial；真实缺产物、关键结构或合同值仍会降级。
 
-实际本地合成测试中，六个 unittest 全部通过；其中真实渲染测试由 LibreOffice 生成六页 PDF 和六张 PNG，缺 review 时保持 partial，缺失案例特有字段会明确列出，模拟转换失败时同前缀旧 PDF/PNG 会被清除而不能复用。另一次持久合成运行逐页查看六张 PNG 后重跑，success 且 `missing_output_fields=[]`。结构编辑回归还实际执行 duplicate/delete/move/set_text/set_notes，导出六页 PDF/PNG，页数保持六页，模板 hash 不变，布局检查无错误。
-
-这些证据只验证合成输入上的工具行为，不是组织方三个固定案例的结果，也不是与基础 Agent 的公平对照。未据此宣称质量/效率增益、创新分或最终成绩；正式比较由平台在相同输入和运行条件下生成。
+本地合成回归验证六页 PPTX 的构建、原包编辑、模板/备注保留、图片 alt、阅读顺序、可访问性错误检测、失败合同 shell、stale preview 防护和真实 PDF/PNG。一个严格可访问性模式下的正常编辑流水线可获得 `success`，用于回归“所有正常任务都 partial”的问题。测试只证明工具行为，不是平台固定案例结果、对照分数或最终成绩。

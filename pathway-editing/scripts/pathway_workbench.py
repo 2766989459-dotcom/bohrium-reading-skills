@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-pathway_workbench.py 2.0 — biological mechanism/pathway drawing, checking and source-preserving edit.
+pathway_workbench.py 3.0 — biological mechanism/pathway drawing, checking and source-preserving edit.
 
-  scaffold -> pathway.schema.json
-  render   spec.json --out-prefix pathway  (editable layered SVG + PNG/PDF + export checks)
-  validate spec.json --out validate.json
-  map      spec.json --out mapping.json
-  edit     base_spec.json edits.json --out edited_spec.json
+  scaffold    -> pathway.schema.json
+  render      spec.json --out-prefix pathway  (editable layered SVG + PNG/PDF + export checks)
+  validate    spec.json --out validate.json
+  map         spec.json --out mapping.json
+  edit        base_spec.json edits.json --out edited_spec.json
+  import-data table.csv/json -> source-bound numeric data_encoding records
+  run         spec.json --case case.json --out-dir output  (complete result.json + artifacts)
 
 The model reads the actual material and supplies entities, relations, compartments, evidence
 and layout. This script handles deterministic rendering and structural checks. It never infers
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import json
 import math
 import sys
@@ -30,11 +33,12 @@ import matplotlib
 matplotlib.use("Agg")
 matplotlib.rcParams["svg.fonttype"] = "none"
 matplotlib.rcParams["pdf.fonttype"] = 42
+matplotlib.rcParams["svg.hashsalt"] = "pathway-workbench-3"
 import matplotlib.pyplot as plt
 from matplotlib.patches import Ellipse, FancyBboxPatch, FancyArrowPatch, Rectangle
 from matplotlib.lines import Line2D
 
-SCHEMA = "pathway-workbench/2.0"
+SCHEMA = "pathway-workbench/3.0"
 REL_SPEC = {
     "activation": {"arrow": "-|>", "color": "#2e7d32", "label": None, "directed": True},
     "inhibition": {"arrow": "-[", "color": "#c62828", "label": None, "directed": True},
@@ -78,6 +82,8 @@ def build_scaffold() -> Dict[str, Any]:
                            "value": "<number>", "unit": "<unit>", "source": "<quote ref>"}],
         "legend": [{"type": "<relation type>", "label": "<display>", "source": "<quote ref>"}],
         "layout": {"width": 8.0, "height": 5.5, "dpi": 300},
+        "result_fields": {"<case-specific output_contract key>": "<explicit value or null>"},
+        "uncertainty": ["<material or export limitation>"],
         "edit_operation": {"op": "update_entity|update_relation|add_entity|add_relation|remove_relation|update_encoding|update_compartment|update_legend|update_layout",
                             "reason": "<why this edit is justified>", "source": "<new evidence if changed>"},
         "rules": [
@@ -127,6 +133,20 @@ def build_validate(spec: Dict[str, Any]) -> Dict[str, Any]:
     comps = spec.get("compartments") or []
     ids = {e.get("id") for e in ents}
     comp_ids = {c.get("id") for c in comps}
+    entity_id_list = [e.get("id") for e in ents]
+    duplicate_entities = sorted({str(x) for x in entity_id_list if entity_id_list.count(x) > 1})
+    checks.append({"name": "entity_id_uniqueness", "pass": not duplicate_entities,
+                   "detail": f"{len(duplicate_entities)} duplicate entity ids", "missing": duplicate_entities[:20]})
+    layout = spec.get("layout") or {}
+    try:
+        width, height = float(layout.get("width", 8)), float(layout.get("height", 5.5))
+        bad_bounds = [e.get("id") for e in ents
+                      if (e.get("x") is not None and not 0 <= float(e["x"]) <= width)
+                      or (e.get("y") is not None and not 0 <= float(e["y"]) <= height)]
+    except (TypeError, ValueError):
+        bad_bounds = ["<invalid layout or coordinate>"]
+    checks.append({"name": "layout_bounds", "pass": not bad_bounds,
+                   "detail": "explicit entity coordinates must lie within the declared canvas", "missing": bad_bounds[:20]})
 
     bad_ent = []
     for e in ents:
@@ -195,19 +215,25 @@ def build_validate(spec: Dict[str, Any]) -> Dict[str, Any]:
             bad_denc.append(d.get("entity"))
     checks.append({"name": "data_encoding", "pass": not bad_denc,
                    "detail": f"{len(denc)} encodings; require entity/metric/finite value/unit/source", "missing": bad_denc[:20]})
+    encoding_keys = [(d.get("entity"), d.get("metric")) for d in denc]
+    duplicate_encodings = sorted({str(k) for k in encoding_keys if encoding_keys.count(k) > 1})
+    checks.append({"name": "data_uniqueness", "pass": not duplicate_encodings,
+                   "detail": "one value per entity/metric encoding", "missing": duplicate_encodings[:20]})
 
     used = {r.get("type") for r in rels if r.get("type") in REL_SPEC}
     legend = spec.get("legend") or []
     missing_leg = [t for t in sorted(used) if not _legend_has_type(legend, t)]
     checks.append({"name": "legend_consistency", "pass": not missing_leg,
                    "detail": f"{len(used)} used relation types; legend must cover each type", "missing": missing_leg[:20]})
-    hard_names = {"entity_naming", "compartment_placement", "compartment_sources", "relation_semantics",
-                  "relation_uniqueness", "data_encoding", "legend_consistency"}
+    hard_names = {"entity_naming", "entity_id_uniqueness", "layout_bounds", "compartment_placement", "compartment_sources", "relation_semantics",
+                  "relation_uniqueness", "data_encoding", "data_uniqueness", "legend_consistency"}
     return {"schema_version": SCHEMA, "step": "validate", "pass": all(c["pass"] for c in checks if c["name"] in hard_names),
             "checks": checks}
 
 
-def _layout(entities: List[Dict[str, Any]], compartments: List[Dict[str, Any]], W: float, H: float):
+def _layout(entities: List[Dict[str, Any]], compartments: List[Dict[str, Any]], W: float, H: float,
+            relations: Optional[List[Dict[str, Any]]] = None):
+    spec_relations_for_layout = relations or []
     ordered = sorted(compartments, key=lambda c: c.get("order", 0))
     n = max(len(ordered), 1)
     band_h = H / n
@@ -218,8 +244,24 @@ def _layout(entities: List[Dict[str, Any]], compartments: List[Dict[str, Any]], 
     for e in entities:
         grouped[e.get("compartment") or (ordered[0]["id"] if ordered else "")].append(e)
     pos = {}
+    flow_ranks = {e.get("id"): 0 for e in entities}
+    if not any(e.get("rank") is not None for e in entities):
+        # Relax directed edges to obtain stable left-to-right ranks; cycles simply stop changing.
+        for _ in range(max(len(entities), 1)):
+            changed = False
+            for r in spec_relations_for_layout:
+                if r.get("type") in ("binding", "containment") or r.get("direction") == "bidirectional":
+                    continue
+                source, target = r.get("from"), r.get("to")
+                if r.get("direction") == "backward":
+                    source, target = target, source
+                if source in flow_ranks and target in flow_ranks and flow_ranks[target] < flow_ranks[source] + 1:
+                    flow_ranks[target] = flow_ranks[source] + 1
+                    changed = True
+            if not changed:
+                break
     for cid, items in grouped.items():
-        items = sorted(items, key=lambda e: (e.get("rank", 0), str(e.get("id"))))
+        items = sorted(items, key=lambda e: (e.get("rank", flow_ranks.get(e.get("id"), 0)), str(e.get("id"))))
         y_top, bh = bands.get(cid, (0, H))
         count = len(items)
         cols = max(1, math.ceil(math.sqrt(count)))
@@ -283,6 +325,50 @@ def _draw_relation(ax, r, pos, mutual):
                 gid="layer-relation")
 
 
+def import_table(path: str, entity_column: str, value_column: str, metric: str, unit: str,
+                 source: str, entity_map_path: Optional[str] = None) -> Dict[str, Any]:
+    """Import only observed numeric cells; never interpolate or repair missing data."""
+    if not source or not metric or not unit:
+        raise ValueError("import-data requires source, metric and unit")
+    source_path = Path(path)
+    if source_path.suffix.lower() == ".csv":
+        with source_path.open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+    elif source_path.suffix.lower() == ".json":
+        payload = json.loads(source_path.read_text(encoding="utf-8"))
+        rows = payload.get("rows") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            raise ValueError("JSON table must be a list or an object containing rows[]")
+    else:
+        raise ValueError("import-data supports CSV and JSON tables")
+    entity_map = {}
+    if entity_map_path:
+        entity_map = json.loads(Path(entity_map_path).read_text(encoding="utf-8"))
+    encodings = []
+    skipped = []
+    for index, row in enumerate(rows, start=2):
+        if not isinstance(row, dict):
+            raise ValueError(f"row {index} is not an object")
+        raw_entity = row.get(entity_column)
+        raw_value = row.get(value_column)
+        if raw_entity in (None, "") and raw_value in (None, ""):
+            skipped.append({"row": index, "reason": "empty entity and value"})
+            continue
+        if raw_entity in (None, "") or raw_value in (None, ""):
+            raise ValueError(f"row {index} has an incomplete entity/value pair")
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            raise ValueError(f"row {index} value is not numeric: {raw_value!r}")
+        if not math.isfinite(value):
+            raise ValueError(f"row {index} value is not finite")
+        encodings.append({"entity": entity_map.get(str(raw_entity), str(raw_entity)), "metric": metric,
+                          "value": value, "unit": unit, "source": f"{source}#row={index}"})
+    return {"schema_version": SCHEMA, "step": "import-data", "source_table": str(source_path),
+            "entity_column": entity_column, "value_column": value_column, "rows_read": len(rows),
+            "rows_skipped": skipped, "data_encoding": encodings}
+
+
 def _label_color(face_color: Any) -> str:
     try:
         r, g, b = face_color[:3]
@@ -300,7 +386,7 @@ def build_render(spec: Dict[str, Any], out_prefix: str) -> Dict[str, Any]:
     layout = spec.get("layout") or {}
     W, H = float(layout.get("width", 8)), float(layout.get("height", 5.5))
     dpi = int(layout.get("dpi", 300))
-    pos, bands = _layout(entities, comps, W, H)
+    pos, bands = _layout(entities, comps, W, H, rels)
     denc_map = {}
     for d in denc:
         try:
@@ -310,6 +396,8 @@ def build_render(spec: Dict[str, Any], out_prefix: str) -> Dict[str, Any]:
     vmin = min(denc_map.values()) if denc_map else 0.0
     vmax = max(denc_map.values()) if denc_map else 1.0
     cmap = plt.cm.viridis
+    prefix_path = Path(out_prefix)
+    prefix_path.parent.mkdir(parents=True, exist_ok=True)
 
     fig, ax = plt.subplots(figsize=(W, H))
     ax.set_xlim(0, W); ax.set_ylim(0, H); ax.set_aspect("equal"); ax.axis("off")
@@ -363,19 +451,23 @@ def build_render(spec: Dict[str, Any], out_prefix: str) -> Dict[str, Any]:
     if spec.get("title"):
         ax.set_title(spec["title"], fontsize=11, pad=12, gid="layer-title")
 
-    fig.savefig(out_prefix + ".svg", format="svg", bbox_inches="tight", dpi=dpi)
+    fig.savefig(out_prefix + ".svg", format="svg", bbox_inches="tight", dpi=dpi, metadata={"Date": None})
     fig.savefig(out_prefix + ".png", format="png", bbox_inches="tight", dpi=dpi)
-    fig.savefig(out_prefix + ".pdf", format="pdf", bbox_inches="tight")
+    fig.savefig(out_prefix + ".pdf", format="pdf", bbox_inches="tight", metadata={"CreationDate": None})
     plt.close(fig)
     svg_path = Path(out_prefix + ".svg")
     svg = svg_path.read_text(encoding="utf-8")
     files = {ext: Path(out_prefix + "." + ext) for ext in ("svg", "png", "pdf")}
+    layers = sorted(set(part.split('"', 1)[0] for part in svg.split('id="layer-')[1:]))
     return {"schema_version": SCHEMA, "step": "render", "entities": len(entities),
             "relations": len(rels), "compartments": len(comps),
             "files": {k: str(v) for k, v in files.items()},
             "file_bytes": {k: v.stat().st_size for k, v in files.items()},
             "svg_text_elements": svg.count("<text"),
-            "svg_layers": sorted(set(part.split('"', 1)[0] for part in svg.split('id="layer-')[1:]))}
+            "svg_layers": layers,
+            "export_checks": {"all_nonempty": all(v.stat().st_size > 0 for v in files.values()),
+                              "svg_real_text": svg.count("<text") > 0,
+                              "required_layers": all(layer in layers for layer in (["entity"] + (["relation", "legend"] if rels else [])))}}
 
 
 def _history_entry(op: Dict[str, Any], before: Any, after: Any) -> Dict[str, Any]:
@@ -470,6 +562,110 @@ def edit_spec(base: Dict[str, Any], edits: Dict[str, Any]) -> Tuple[Dict[str, An
     return spec, report
 
 
+def _contract_keys(contract: Any) -> List[str]:
+    if isinstance(contract, dict):
+        return [str(k) for k in contract]
+    if isinstance(contract, list):
+        keys = []
+        for item in contract:
+            if isinstance(item, str):
+                keys.append(item)
+            elif isinstance(item, dict):
+                key = item.get("name") or item.get("field") or item.get("key") or item.get("id")
+                if key:
+                    keys.append(str(key))
+        return keys
+    return []
+
+
+def run_pipeline(spec: Dict[str, Any], case_path: str, out_dir: str) -> Dict[str, Any]:
+    """Create the complete per-case deliverable, including honest partial/failure records."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    case = json.loads(Path(case_path).read_text(encoding="utf-8"))
+    case_id = case.get("case_id") or case.get("id")
+    (out / "pathway_spec.json").write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+    validation = build_validate(spec)
+    (out / "validate.json").write_text(json.dumps(validation, ensure_ascii=False, indent=2), encoding="utf-8")
+    mapping = build_mapping(spec)
+    (out / "mapping.json").write_text(json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8")
+    errors = []
+    render_report: Dict[str, Any] = {"schema_version": SCHEMA, "step": "render", "files": {}, "export_checks": {}}
+    try:
+        render_report = build_render(spec, str(out / "pathway"))
+    except Exception as exc:
+        errors.append(f"render: {exc}")
+        render_report["error"] = str(exc)
+    (out / "render_report.json").write_text(json.dumps(render_report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    source_refs = spec.get("sources")
+    if not source_refs:
+        source_refs = sorted({str(item.get("source")) for group in (mapping["entities"], mapping["relations"], mapping["compartments"])
+                              for item in group if item.get("source")})
+        source_refs += sorted({str(d.get("source")) for d in mapping["data_encoding"] if d.get("source")})
+    uncertainty = list(spec.get("uncertainty") or [])
+    changes = list(spec.get("changes") or [])
+    if not changes:
+        changes = ["Rendered from the source-bound specification"]
+        if spec.get("edit_history"):
+            changes += [f"{h.get('op')}: {h.get('reason')}" for h in spec["edit_history"]]
+    export_checks = render_report.get("export_checks") or {}
+    export_ok = bool(export_checks) and all(export_checks.values())
+    if not validation.get("pass"):
+        uncertainty.append("One or more structural validation checks failed; see validate.json")
+    if not export_ok:
+        uncertainty.append("One or more required export checks failed; see render_report.json")
+    if not case_id:
+        uncertainty.append("case_id is missing from the supplied case.json")
+    status = "success" if validation.get("pass") and export_ok and case_id and not errors else ("partial" if (out / "pathway.svg").exists() else "failed")
+
+    generated = {
+        "case_id": case_id, "status": status, "sources": source_refs, "uncertainty": uncertainty, "changes": changes,
+        "editable_source": "pathway.svg", "source_file": "pathway.svg", "svg": "pathway.svg",
+        "png": "pathway.png", "preview": "pathway.png", "pdf": "pathway.pdf",
+        "spec": "pathway_spec.json", "pathway_spec": "pathway_spec.json", "mapping": "mapping.json",
+        "evidence": "mapping.json", "validation": "validate.json", "audit": "validate.json",
+        "render_report": "render_report.json", "export_checks": export_checks,
+    }
+    result_fields = spec.get("result_fields") or {}
+    result = dict(generated)
+    result["artifacts"] = {ext: f"pathway.{ext}" for ext in ("svg", "png", "pdf") if (out / f"pathway.{ext}").exists()}
+    result["validation_pass"] = bool(validation.get("pass"))
+    result["errors"] = errors
+    contract = case.get("output_contract")
+    missing_fields = []
+    for key in _contract_keys(contract):
+        if key in result_fields:
+            result[key] = result_fields[key]
+        elif key in generated:
+            result[key] = generated[key]
+        else:
+            lowered = key.lower()
+            if "svg" in lowered or "editable" in lowered:
+                result[key] = "pathway.svg"
+            elif "png" in lowered or "preview" in lowered:
+                result[key] = "pathway.png"
+            elif "pdf" in lowered:
+                result[key] = "pathway.pdf"
+            elif "mapping" in lowered or "evidence" in lowered:
+                result[key] = "mapping.json"
+            elif "valid" in lowered or "audit" in lowered:
+                result[key] = "validate.json"
+            elif "spec" in lowered:
+                result[key] = "pathway_spec.json"
+            else:
+                result[key] = None
+                missing_fields.append(key)
+    if missing_fields:
+        result["uncertainty"] = list(result["uncertainty"]) + [f"Case-specific output_contract fields need explicit values: {', '.join(missing_fields)}"]
+        result["status"] = "partial" if result["status"] == "success" else result["status"]
+    result["output_contract_fields"] = _contract_keys(contract)
+    (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"schema_version": SCHEMA, "step": "run", "status": result["status"], "result": str(out / "result.json"),
+            "validation_pass": result["validation_pass"], "export_checks": export_checks,
+            "missing_contract_fields": missing_fields, "errors": errors}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Biological pathway drawing and source-preserving edit workbench.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -478,6 +674,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     s = sub.add_parser("validate"); s.add_argument("spec"); s.add_argument("--out", default=None)
     s = sub.add_parser("map"); s.add_argument("spec"); s.add_argument("--out", default=None)
     s = sub.add_parser("edit"); s.add_argument("spec"); s.add_argument("edits"); s.add_argument("--out", required=True)
+    s = sub.add_parser("import-data"); s.add_argument("table")
+    s.add_argument("--entity-column", required=True); s.add_argument("--value-column", required=True)
+    s.add_argument("--metric", required=True); s.add_argument("--unit", required=True); s.add_argument("--source", required=True)
+    s.add_argument("--entity-map", default=None)
+    s = sub.add_parser("run"); s.add_argument("spec"); s.add_argument("--case", required=True); s.add_argument("--out-dir", required=True)
     args = ap.parse_args(argv)
     try:
         if args.cmd == "scaffold":
@@ -492,14 +693,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             base = json.loads(Path(args.spec).read_text(encoding="utf-8"))
             edits = json.loads(Path(args.edits).read_text(encoding="utf-8"))
             edited, report = edit_spec(base, edits)
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(json.dumps(edited, ensure_ascii=False, indent=2), encoding="utf-8")
             result = report; payload = json.dumps(result, ensure_ascii=False, indent=2)
+        elif args.cmd == "import-data":
+            result = import_table(args.table, args.entity_column, args.value_column, args.metric,
+                                  args.unit, args.source, args.entity_map)
+            payload = json.dumps(result, ensure_ascii=False, indent=2)
+        elif args.cmd == "run":
+            spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+            result = run_pipeline(spec, args.case, args.out_dir)
+            payload = json.dumps(result, ensure_ascii=False, indent=2)
         else:
             result = build_validate(json.loads(Path(args.spec).read_text(encoding="utf-8")))
             payload = json.dumps(result, ensure_ascii=False, indent=2)
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)); return 2
     out_path = getattr(args, "out", None)
+    if out_path:
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     if out_path and args.cmd != "edit":
         Path(out_path).write_text(payload, encoding="utf-8")
         print(json.dumps({"ok": True, "out": out_path, "step": args.cmd}, ensure_ascii=False))

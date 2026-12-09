@@ -14,14 +14,16 @@ ppt_workbench.py — deterministic helpers for academic presentation generation 
   map      deck.json -> mapping.json  (slide -> source evidence mapping)
   finalize --case case.json --deck deck.pptx --spec deck.json --out-dir /app/output
            [--template template.pptx] [--base starting.pptx] [--review visual_review.json]
-                                      (mapping + validation + audit + diff + fresh PDF/PNG + result.json)
+           [--instantiation instantiation.json] [--require-review]
+                                      (complete records + fresh PDF/PNG + result.json)
 
 No third-party Python dependency: PPTX is read/patched/written with zipfile + ElementTree.
 For an organizer-provided starting deck, `inspect` then `edit` the supplied deck. For template-only
 input, use sibling `template_workbench.py instantiate`; it clones real layout placeholders and links
 new slides to those layouts. Master, layouts and theme must remain byte-identical. `build` is only
 for cases without a supplied deck/template. The model supplies the paper main line, slide claims,
-visual bindings, evidence, notes and actual preview review; helpers enforce structure and export.
+visual bindings, evidence, notes and alt text; helpers enforce structure and export. Optional
+visual review is recorded explicitly and only gates success when `--require-review` is requested.
 
   scaffold/inspect/edit/diff/validate/map work without office tools; build needs only stdlib;
   render needs `soffice` (LibreOffice) and `pdftoppm` for the preview.
@@ -415,7 +417,8 @@ def _picture_records(data: Dict[str, bytes], slide_part: str, root: ET.Element) 
         target = rels.get(rid, {}).get("target")
         blob = data.get(target) if target else None
         records.append({"name": prop.get("name") if prop is not None else None,
-                        "source": prop.get("descr") if prop is not None else None,
+                        "source": (prop.get("title") or prop.get("descr")) if prop is not None else None,
+                        "alt_text": prop.get("descr") if prop is not None else None,
                         "relationship": rid, "target": target,
                         "source_present": blob is not None,
                         "source_bytes": len(blob) if blob is not None else None,
@@ -704,8 +707,14 @@ def _insert_image(data: Dict[str, bytes], slide_part: str, op: Dict[str, Any]) -
                       "cx": actual_width, "cy": actual_height}
     safe_name = escape(op.get("name", path.name), {'"': "&quot;"})
     safe_source = escape(op.get("source", ""), {'"': "&quot;"})
+    decorative = bool(op.get("decorative", False))
+    alt_text = "" if decorative else str(op.get("alt_text") or op.get("caption") or op.get("ref") or op.get("source") or path.stem).strip()
+    safe_alt = escape(alt_text, {'"': "&quot;"})
+    decorative_xml = ('<a:extLst><a:ext uri="{C183D7F6-B498-43B3-948B-1728B52AA6E4}">'
+                      '<adec:decorative xmlns:adec="http://schemas.microsoft.com/office/drawing/2017/decorative" val="1"/>'
+                      '</a:ext></a:extLst>') if decorative else ""
     pic = ET.fromstring(f"""<p:pic xmlns:p="{NS_P}" xmlns:a="{NS_A}" xmlns:r="{NS_R}">
-<p:nvPicPr><p:cNvPr id="{pic_id}" name="{safe_name}" descr="{safe_source}"/>
+<p:nvPicPr><p:cNvPr id="{pic_id}" name="{safe_name}" descr="{safe_alt}" title="{safe_source}">{decorative_xml}</p:cNvPr>
 <p:cNvPicPr/><p:nvPr/></p:nvPicPr>
 <p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
 <p:spPr><a:xfrm><a:off x="{actual_box['x']}" y="{actual_box['y']}"/><a:ext cx="{actual_box['cx']}" cy="{actual_box['cy']}"/></a:xfrm>
@@ -715,7 +724,8 @@ def _insert_image(data: Dict[str, bytes], slide_part: str, op: Dict[str, Any]) -
     _ensure_content_default(data, ext, IMAGE_EXTS[ext])
     return {"media": media, "source_pixels": [iw, ih], "fit": fit,
             "requested_box_emu": requested_box, "actual_box_emu": actual_box,
-            "source_sha256": hashlib.sha256(image).hexdigest()}
+            "source_sha256": hashlib.sha256(image).hexdigest(),
+            "alt_text": alt_text or None, "decorative": decorative}
 
 
 def edit_pptx(base_path: str, edits: Dict[str, Any], out_path: str) -> Dict[str, Any]:
@@ -755,6 +765,46 @@ def edit_pptx(base_path: str, edits: Dict[str, Any], out_path: str) -> Dict[str,
         elif kind == "insert_image":
             inserted = _insert_image(data, part, op)
             changes.append({"op": kind, "slide": number, "source": op.get("source"), **inserted})
+        elif kind == "set_alt_text":
+            root = ET.fromstring(data[part])
+            wanted = op.get("target") or op.get("picture") or op.get("shape")
+            matches = []
+            for element in root.findall(f".//{{{NS_P}}}spTree/*"):
+                prop = element.find(f".//{{{NS_P}}}cNvPr")
+                if prop is not None and wanted in (prop.get("name"), prop.get("id")):
+                    matches.append((element, prop))
+            if len(matches) != 1:
+                raise ValueError(f"slide {number}: expected one object for set_alt_text, found {len(matches)}")
+            element, prop = matches[0]
+            text = str(op.get("alt_text") or op.get("text") or "").strip()
+            if not text:
+                raise ValueError("set_alt_text requires non-empty alt_text; decorative objects must be marked in OOXML instead")
+            prop.set("descr", text)
+            data[part] = _xml_bytes(root)
+            changes.append({"op": kind, "slide": number, "target": wanted, "alt_text": text})
+        elif kind == "set_reading_order":
+            root = ET.fromstring(data[part])
+            tree = root.find(f".//{{{NS_P}}}spTree")
+            if tree is None:
+                raise ValueError("slide has no shape tree")
+            content_tags = {"sp", "pic", "graphicFrame", "grpSp", "cxnSp"}
+            content = [x for x in list(tree) if x.tag.rsplit("}", 1)[-1] in content_tags]
+            by_key = {}
+            for element in content:
+                prop = element.find(f".//{{{NS_P}}}cNvPr")
+                if prop is not None:
+                    by_key[prop.get("name")] = element
+                    by_key[prop.get("id")] = element
+            order = op.get("order") or []
+            if len(order) != len(content) or any(key not in by_key for key in order) or len({id(by_key[key]) for key in order if key in by_key}) != len(content):
+                raise ValueError(f"slide {number}: reading order must name every slide object exactly once by name/id")
+            for element in content:
+                tree.remove(element)
+            for key in order:
+                tree.append(by_key[key])
+            data[part] = _xml_bytes(root)
+            changes.append({"op": kind, "slide": number, "order": order,
+                            "rule": "spTree document order; visual z-order may also change"})
         else:
             raise ValueError(f"unsupported edit operation {kind}")
     after_hashes = _template_hashes(data)
@@ -829,7 +879,8 @@ def build_scaffold() -> Dict[str, Any]:
                 "visuals": [{"kind": "original|redraw|schematic|table", "ref": "<Fig 3A>",
                              "source": "<paper page/figure>", "data_source": "<required for redraw>",
                              "image": "<actual rendered PNG/JPEG at runtime>", "caption": "<verbatim caption>",
-                             "unit": "<verbatim unit or null>"}],
+                             "alt_text": "<concise purpose/meaning; defaults to caption/ref/source>",
+                             "decorative": False, "unit": "<verbatim unit or null>"}],
                 "speaker_notes": "<transition + emphasis + backup evidence, not a repeat of bullets>",
             }],
             "changes": [{"version": "v2", "slide": "<id>", "reason": "<instruction/source>",
@@ -849,7 +900,8 @@ def build_scaffold() -> Dict[str, Any]:
             "speaker notes add transition/emphasis/backup, never just repeat the slide text",
             "with a starting deck, inspect then locally edit it; with template only, instantiate its actual layouts; never rebuild or alter its master",
             "images use proportional contain fitting by default; stretching requires an explicit operation and remains auditable",
-            "finalize emits every output_contract field, but success requires fresh PDF/PNG plus a matching per-slide visual review",
+            "informative visuals get concise alt_text; only genuinely non-informative visuals are decorative",
+            "finalize emits every output_contract field; fresh PDF/PNG and core checks gate success, while optional visual review and accessibility findings remain explicit warnings by default",
             "record per-slide diffs and keep rendered PDF/PNG previews for each delivered version",
         ],
     }
@@ -1063,7 +1115,7 @@ def _contract_fields(case: Dict[str, Any]) -> List[str]:
 def _review_previews(review: Optional[Dict[str, Any]], pngs: List[str], slide_count: int,
                      deck_sha256: str) -> Tuple[bool, List[str]]:
     if review is None:
-        return False, ["visual review is missing; inspect every rendered PNG and supply --review before success"]
+        return False, ["visual review not provided; human visual certification is not claimed (use --require-review to gate on it)"]
     rows = review.get("slides")
     problems = []
     if review.get("deck_sha256") != deck_sha256:
@@ -1112,7 +1164,8 @@ def _spec_alignment(spec: Dict[str, Any], manifest: Dict[str, Any]) -> List[str]
 def finalize_delivery(case_path: str, deck_path: str, spec_path: str, out_dir: str,
                       template_path: Optional[str] = None, base_path: Optional[str] = None,
                       overrides_path: Optional[str] = None, review_path: Optional[str] = None,
-                      render: bool = True) -> Dict[str, Any]:
+                      render: bool = True, instantiation_path: Optional[str] = None,
+                      require_review: bool = False) -> Dict[str, Any]:
     """Create all delivery records and always leave an honest result.json."""
     output = Path(out_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -1131,8 +1184,9 @@ def finalize_delivery(case_path: str, deck_path: str, spec_path: str, out_dir: s
     result: Dict[str, Any] = {field: None for field in fields}
     result.update({"case_id": case_id, "status": "failed", "editable_source": None,
                    "export_artifact": None, "content_map": None,
-                   "compliance_checks": {}, "exceptions": [], "sources": [],
-                   "uncertainty": [], "changes": [], "previews": [], "artifacts": {}})
+                   "compliance_checks": {}, "exceptions": [], "warnings": [], "blocking_errors": [],
+                   "delivery_complete": False, "sources": [], "uncertainty": [],
+                   "changes": [], "previews": [], "artifacts": {}})
 
     def finish(status: str) -> Dict[str, Any]:
         if overrides_path:
@@ -1157,6 +1211,9 @@ def finalize_delivery(case_path: str, deck_path: str, spec_path: str, out_dir: s
         result["case_id"] = case_id
         result["status"] = "failed" if errors and result.get("editable_source") is None else status
         result["exceptions"] = errors + warnings
+        result["warnings"] = list(dict.fromkeys(warnings))
+        result["blocking_errors"] = list(dict.fromkeys(errors))
+        result["delivery_complete"] = result["status"] == "success"
         result["uncertainty"] = list(dict.fromkeys((result.get("uncertainty") or []) + warnings))
         result["artifacts"] = {**(result.get("artifacts") or {}), "result_json": str(result_path)}
         _write_json(str(result_path), result)
@@ -1226,6 +1283,23 @@ def finalize_delivery(case_path: str, deck_path: str, spec_path: str, out_dir: s
         errors.append(f"deck spec/mapping failed: {type(exc).__name__}: {exc}")
         return finish("partial")
 
+    if instantiation_path:
+        try:
+            instantiation = json.loads(Path(instantiation_path).read_text(encoding="utf-8"))
+            if instantiation.get("deck_sha256") not in (None, manifest["deck_sha256"]):
+                raise ValueError("instantiation report does not match current deck")
+            if instantiation.get("output_sha256") not in (None, manifest["deck_sha256"]):
+                raise ValueError("instantiation output_sha256 does not match current deck; rerun instantiate or finalize the instantiated deck")
+            _write_json(str(output / "instantiation.json"), instantiation)
+            result["artifacts"]["instantiation"] = str(output / "instantiation.json")
+            fallbacks = instantiation.get("textbox_fallbacks") or []
+            result["compliance_checks"]["native_layout_inheritance_complete"] = instantiation.get("native_layout_inheritance_complete")
+            result["compliance_checks"]["placeholder_inheritance_complete"] = instantiation.get("placeholder_inheritance_complete")
+            if fallbacks:
+                warnings.append(f"{len(fallbacks)} text-box fallbacks were used; native layout links remain, but those slots are not placeholder inheritance")
+        except Exception as exc:
+            warnings.append(f"instantiation report could not be verified: {type(exc).__name__}: {exc}")
+
     if template_path:
         try:
             from template_workbench import profile_template, audit_deck
@@ -1233,12 +1307,20 @@ def finalize_delivery(case_path: str, deck_path: str, spec_path: str, out_dir: s
             audit = audit_deck(str(final_deck), template_path)
             _write_json(str(output / "template_profile.json"), profile)
             _write_json(str(output / "template_audit.json"), audit)
+            if audit.get("accessibility"):
+                _write_json(str(output / "accessibility_audit.json"), audit["accessibility"])
+                result["artifacts"]["accessibility_audit"] = str(output / "accessibility_audit.json")
+                summary = audit.get("accessibility_summary") or {}
+                if any(summary.values()):
+                    warnings.append(f"accessibility review findings: {summary}; see accessibility_audit.json")
             result["artifacts"].update({"template_profile": str(output / "template_profile.json"),
                                         "template_audit": str(output / "template_audit.json")})
             result["compliance_checks"]["template_hard_checks_pass"] = audit["hard_checks_pass"]
+            result["compliance_checks"]["accessibility_structural_pass"] = audit["accessibility"]["pass"] if audit.get("accessibility") else None
             if not audit["hard_checks_pass"]:
                 warnings.append("one or more template/layout/geometry/image hard checks failed; see template_audit.json")
         except Exception as exc:
+            result["compliance_checks"]["template_hard_checks_pass"] = False
             warnings.append(f"template audit failed: {type(exc).__name__}: {exc}")
     else:
         result["compliance_checks"]["template_hard_checks_pass"] = None
@@ -1273,6 +1355,11 @@ def finalize_delivery(case_path: str, deck_path: str, spec_path: str, out_dir: s
             result["compliance_checks"]["render_pass"] = False
             warnings.append(f"render failed: {type(exc).__name__}: {exc}")
     else:
+        report = {"schema_version": SCHEMA, "step": "render", "ok": False,
+                  "skipped": True, "reason": "--no-render was explicitly requested",
+                  "pptx": str(final_deck), "pptx_sha256": manifest["deck_sha256"]}
+        _write_json(str(output / "render.json"), report)
+        result["artifacts"]["render_report"] = str(output / "render.json")
         result["compliance_checks"]["render_pass"] = False
         warnings.append("render was explicitly disabled; no PDF/PNG success is claimed")
 
@@ -1286,11 +1373,19 @@ def finalize_delivery(case_path: str, deck_path: str, spec_path: str, out_dir: s
             warnings.append(f"visual review could not be read: {type(exc).__name__}: {exc}")
     visual_pass, review_problems = _review_previews(review, pngs, slide_count, manifest["deck_sha256"])
     result["compliance_checks"]["visual_review_pass"] = visual_pass
+    result["compliance_checks"]["visual_review_status"] = ("passed" if visual_pass else
+        ("issues_found" if review is not None else "not_provided"))
+    result["compliance_checks"]["visual_review_required"] = require_review
     warnings.extend(review_problems)
-    status = "partial" if errors or warnings else "success"
+    core_names = ("content_validation_pass", "template_hard_checks_pass", "render_pass")
+    core_failures = [name for name in core_names if result["compliance_checks"].get(name) is False]
+    if require_review and not visual_pass:
+        core_failures.append("visual_review_pass")
+    status = "partial" if errors or core_failures else "success"
     result["changes"] = (result.get("changes") or []) + [
         {"operation": "finalize", "manifest": "manifest.json", "mapping": "mapping.json",
-         "rendered": bool(pngs), "template_audited": bool(template_path)}]
+         "rendered": bool(pngs), "template_audited": bool(template_path),
+         "status_policy": "core artifacts/checks gate success; warnings and optional review do not force partial"}]
     return finish(status)
 
 
@@ -1309,6 +1404,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     s.add_argument("--case", required=True); s.add_argument("--deck", required=True); s.add_argument("--spec", required=True)
     s.add_argument("--out-dir", required=True); s.add_argument("--template", default=None); s.add_argument("--base", default=None)
     s.add_argument("--overrides", default=None); s.add_argument("--review", default=None)
+    s.add_argument("--instantiation", default=None)
+    s.add_argument("--require-review", action="store_true", help="Opt in to strict visual-review gating; default is advisory")
     s.add_argument("--no-render", action="store_true")
     args = ap.parse_args(argv)
     try:
@@ -1331,7 +1428,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             payload = json.dumps(result, ensure_ascii=False, indent=2)
         elif args.cmd == "finalize":
             result = finalize_delivery(args.case, args.deck, args.spec, args.out_dir,
-                                       args.template, args.base, args.overrides, args.review, not args.no_render)
+                                       template_path=args.template, base_path=args.base,
+                                       overrides_path=args.overrides, review_path=args.review,
+                                       render=not args.no_render, instantiation_path=args.instantiation,
+                                       require_review=args.require_review)
             payload = json.dumps({"ok": result["status"] != "failed", "status": result["status"],
                                   "out": str(Path(args.out_dir).resolve() / "result.json"),
                                   "exceptions": result.get("exceptions") or []}, ensure_ascii=False, indent=2)

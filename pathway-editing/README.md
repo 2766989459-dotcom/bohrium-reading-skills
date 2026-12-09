@@ -1,87 +1,75 @@
-# weekly-skill：生物机制与通路图绘制 Skill
+# weekly-skill：生物机制与通路图绘制 Skill（2.0）
 
-围绕「生物机制与通路图绘制」（challenge-83d4f050）开发的、可被 Agent 调用的绘图 Skill。它把机制描述/通路材料走通「读材料 → 定实体与关系 → 定区室布局与图例 → 出可编辑源文件与导出件」，产出**每个实体、每条边可回溯、语义可区分、可继续编辑**的生物机制图。
+针对 challenge `challenge-83d4f050` 的可复用绘图与留痕编辑 Skill。目标是把真实机制材料转换为实体命名正确、相互作用语义明确、区室布局合理、数据编码有单位、来源可回溯的生物机制图，而非只生成装饰性 SVG。
 
----
-
-## 1. 文件与作用
+## 文件与作用
 
 | 文件 | 作用 |
 |-|-|
-| `SKILL.md` | Skill 本体：运行时 I/O、五步流程、spec schema、最小示例 |
-| `scripts/pathway_workbench.py` | `scaffold`（schema）、`render`（区室+分层 SVG/PNG/PDF）、`validate`、`map` |
-| `README.md` | 本说明：方法、依赖、限制、自查 |
+| `SKILL.md` | 运行时输入输出、科学判断步骤、编辑流程、异常与限制 |
+| `scripts/pathway_workbench.py` | `scaffold/render/validate/map/edit` 五个确定性命令 |
+| `README.md` | 方法、依赖、实测记录和自查 |
+| `GITHUB_URL.txt` | 公开作品链接 |
 
----
+## 2.0 改进点
 
-## 2. 方法概述
+1. **完整关系语义**：支持 activation、inhibition、phosphorylation、dephosphorylation、ubiquitination、acetylation、methylation、binding、recruitment、transport、containment、cleavage、degradation；反向和双向关系有明确渲染，修饰有短标注，不确定关系有视觉标识。
+2. **动态图例与数据色标**：图例按实际使用的关系类型生成，避免固定图例漏掉泛素化、招募或转运；数据编码检查有限数值、单位和来源，并显示 viridis 色标。
+3. **区室与角色复核**：区室必须有来源；受体/转录因子的区室位置、跨区室非 transport 边单独提示复核，不自动改写生物结论。
+4. **可编辑导出检查**：SVG 保留真实 `<text>` 和实体/关系/区室/图例图层，输出 PNG/PDF 文件大小、文本数量和图层清单；节点标签根据背景亮度选择黑/白字，图例与色标分开布局。
+5. **来源保持的规格编辑**：`edit` 支持实体、关系、数据、区室、图例和布局操作；每项要求 `reason`，记录 before/after/source，新增实体/关系必须有来源，未提供新来源时保留原来源。
+6. **完整证据映射**：`map` 覆盖实体、关系、区室、数据编码、图例和编辑历史，而非只有实体与边。
 
-1. **命名规范（画对实体）**——实体带 `canonical/aliases/species/kind`，基因斜体、蛋白不斜体；`validate` 强制有来源、kind 合法。
-2. **相互作用语义（画准箭头）**——激活=箭头、抑制=T 形、磷酸化/泛素化=带 P/Ub 标注、结合=线、转运=teal 箭头；反馈环自动弧线避免重叠。
-3. **区室拓扑（画对位置）**——`compartments[]` 按 order 上下分层，受体在膜、转录因子在核；跨区室非 transport 边标待复核。
-4. **图例与数据编码（自洽）**——表达量/置信度映射到节点颜色，`legend_consistency` 核对箭头与颜色编码。
-5. **可编辑源文件 + 导出**——`render` 输出分层可编辑 SVG（真实 `<text>`）+ PNG（300dpi）+ PDF（字体嵌入）。
+## 依赖
 
----
+- Python 3.8+、matplotlib（scientific-python）。
+- 读取论文图稿和数据表时使用运行时的 PDF/OCR 工具；字体回退使用 `font-discovery`。
 
-## 3. 依赖
-
-- Python 3.8+，`matplotlib`（运行时 scientific-python 提供）。
-
----
-
-## 4. 调用方式
+## 调用方式
 
 ```bash
 python3 scripts/pathway_workbench.py scaffold --out pathway.schema.json
-python3 scripts/pathway_workbench.py render pathway_spec.json --out-prefix pathway
 python3 scripts/pathway_workbench.py validate pathway_spec.json --out validate.json
 python3 scripts/pathway_workbench.py map pathway_spec.json --out mapping.json
+python3 scripts/pathway_workbench.py render pathway_spec.json --out-prefix pathway
 ```
 
-完整运行时流程见 `SKILL.md` 第 4 节。
+局部修订不覆盖原规格：
 
----
+```bash
+python3 scripts/pathway_workbench.py edit pathway_spec.json edits.json --out pathway_edited.json
+python3 scripts/pathway_workbench.py validate pathway_edited.json --out edited_validate.json
+python3 scripts/pathway_workbench.py render pathway_edited.json --out-prefix pathway_edited
+```
 
-## 5. 最小调用示例（示意）
-
-> 以下为**示意输入输出，非正式案例结果**。
-
-示意 `pathway_spec.json`（节选）：
+编辑操作示例：
 
 ```json
-{"entities": [{"id": "akt", "label": "AKT", "canonical": "AKT1", "aliases": ["PKB"], "species": "Hs",
-               "kind": "protein", "compartment": "cytoplasm", "source": "fig3_para2"}],
- "relations": [{"from": "rtk", "to": "akt", "type": "phosphorylation", "direction": "forward", "source": "fig3_para1"}]}
+{"operations": [
+  {"op": "update_relation", "from": "rtk", "to": "akt", "type": "phosphorylation",
+   "fields": {"evidence_strength": "inferential"}, "reason": "Match the source qualifier", "source": "fig03_para2"},
+  {"op": "update_encoding", "entity": "akt", "metric": "expression",
+   "fields": {"value": 2.4, "source": "table1_row2_revision"}, "reason": "Use the revised source value"}
+]}
 ```
 
-示意 `render` 输出：`pathway.svg`（含真实 `<text>` 与 `layer-compartment/entity/relation/legend` 图层）、`pathway.png`、`pathway.pdf`。
+## 本地冒烟测试（非平台成绩）
 
-示意 `validate.json`（节选）：
+使用合成机制规格测试了 4 个区室、6 个实体、8 种关系和 3 个带单位的表达量编码：
 
-```json
-{"pass": true,
- "checks": [{"name": "entity_naming", "pass": true},
-            {"name": "relation_semantics", "pass": true},
-            {"name": "compartment_placement", "pass": true},
-            {"name": "data_encoding", "pass": true}]}
-```
+- 硬校验全部通过，包含关系唯一性、区室来源、图例覆盖和数据来源检查；
+- 实际生成 SVG/PNG/PDF，SVG 保留真实文本和 5 类图层；
+- 预览确认图例与色标分离、深色节点文字可读；
+- 留痕编辑新增实体与关系、修改证据强度和数值后，4 项历史记录完整，来源保留，编辑后规格通过校验并重新导出；
+- 缺少编辑原因的操作以退出码 2 拒绝。
 
----
+这些只证明脚本行为，不是固定案例结果或分数提升保证。
 
-## 6. 限制与自查清单
+## 限制与自查
 
-**已知限制（诚实声明）**
+- 模型负责科学阅读、命名归一、关系方向和区室判断；脚本校验不等于生物学证明。
+- 密集分支、复杂复合物和多条反馈边应提供 `rank/x/y` 或拆图。
+- 跨区室非 transport 边只提示复核；数据编码不重算显著性。
+- 最终必须查看 PNG/PDF，检查箭头、标签、图例、色标和字体替换。
 
-- 实体/关系抽取、命名归一与区室判断由模型完成，脚本只做确定性绘图、分层 SVG、导出与结构校验；
-- 区室内为等距排布，密集分支需模型给坐标；
-- 跨区室非 transport 边只提示复核，不自动改写生物学含义；
-- 数据编码只做颜色映射与来源校验，不重算表达量/显著性。
-
-**提交前自查**
-
-1. `result.json` 是否含 `case_id` 与 `output_contract` 全部字段；
-2. 是否交付 `pathway.svg` + `pathway.png` + `pathway.pdf`；
-3. 每个实体是否有 canonical/kind/compartment/source；基因是否斜体、与蛋白区分；
-4. 相互作用类型与箭头端点是否一致；区室是否放对（受体在膜、转录因子在核）；
-5. 未编造实体、关系、数值、测试成绩或运行日志。
+交付前检查：`result.json` 是否含 `case_id` 与全部 `output_contract` 字段；是否有 SVG/PNG/PDF、spec、mapping、validate 和编辑历史；是否未编造实体、关系、数值、正式案例答案、成绩或日志。

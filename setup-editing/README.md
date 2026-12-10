@@ -13,7 +13,6 @@
 | `tests/test_workbench.py` | 明确标注的合成回归；通过真实子进程生成并检查 SVG/PNG/PDF |
 | `README.md` | 使用、schema、方法、依赖、限制和维护说明 |
 | `SUBMISSION.md` | 本次实现变化、实际验证范围与诚实边界 |
-| `REFERENCES.md` | Graphviz/Nature/W3C 方法来源、具体应用及 search-text-only 限制 |
 | `GITHUB_URL.txt` | 既有作品链接记录；本次修改未执行上传或链接有效性声明 |
 
 全部提交资源均为 UTF-8 文本；运行时图稿由用户案例实际生成。
@@ -117,22 +116,12 @@ python3 scripts/setup_workbench.py run \
 | `title` | 图题，不用于补造科学结论 |
 | `sources` | 来源注册表；每项 `id/file/quote`，可选 `page/locator.lines/json_pointer/version` |
 | `source` / `source_ids` | 元素引用一个或多个注册 ID |
-| `layout` | 英寸画布、dpi、自动扩展、节点尺寸、`rankdir`、`splines` 和可选显式/归一化坐标 |
+| `layout` | 英寸画布、dpi、自动扩展、节点尺寸和可选显式坐标 |
 | `data_mappings` | 源值到 `label/edge_label/node_color/stroke_width` 的显式编码 |
 | `contract_values` | 自动映射无法表达的案例特有契约字段 |
 | `uncertainty` | 材料缺失、歧义、冲突和限制；与软件错误区分 |
 | `unjudgeable` / `unjudgeable_reason` | 科学材料不足以形成可靠图稿时使用 |
 | `human_confirmation` | 默认 `not provided`；脚本不会自动写成已确认 |
-
-布局字段：
-
-- `rankdir`: `LR`（默认）/`RL`/`TB`/`BT`，仅控制层级几何方向；科学方向仍由边和端口声明。
-- `splines`: `ortho`（默认）/`polyline`/`spline`/`curved`，兼容别名 `true→spline`、`false→polyline`。不安装或调用 Graphviz。
-- `ortho` 用实际命名端口、非关联节点障碍和确定性 A* 选路；代价包含长度、弯折、与已有边的交叉和重叠。简单无交叉 dogleg 走快速路径。
-- 同层以重心排序减少分支/合流交叉，边上的多个连接按对端几何顺序分离，回流优先走外侧通道。`render_report.json` 记录 waypoints 和实际几何诊断。
-- `positions` 可用 `layout.normalized:true` 或逐项 `normalized:true` 指定 0–1 坐标。长标签不再静默截断，自动扩展会考虑所需节点高度。
-- 默认图内不显示来源 ID（`style.show_source_tags:false`），来源账本不受影响；需要图内标签时再打开。
-- 默认文字统一检查 WCAG `4.5:1`；深色源映射节点自动切换高对比文字。边交叉、边/节点相交、文字/文字及边标签/节点重叠的残余诊断为警告，必须打开预览复核，但不单独导致 `partial`。
 
 `scaffold` 可生成带占位符的结构，占位符不是可运行事实：
 
@@ -148,8 +137,8 @@ python3 scripts/setup_workbench.py scaffold --mode edit --out /tmp/edit-scaffold
 - 端口：`{"id":"out","side":"right"}`；side 也可为 `left/top/bottom/auto`。
 - `links[]`: `id/from/from_port/to/to_port/flow/direction/source`。
 - `flow`: `material` 实线、`energy` 虚线、`info` 点线，并由图例冗余标色。
-- `direction`: `forward` 或 `bidirectional`。箭头从源端口指向目标端口，不再从部件中心盲目连线；首末段受声明端口 side 约束。
-- 回边加 `role:"recycle"`；其余环报错。默认正交路由绕开非关联部件，回流走外侧通道。脚本检查结构，不推断源文中的箭头语义。
+- `direction`: `forward` 或 `bidirectional`。箭头从源端口指向目标端口，不再从部件中心盲目连线。
+- 回边加 `role:"recycle"`；其余环报错。脚本检查结构，不推断源文中的箭头语义。
 
 ### 5.3 route
 
@@ -157,7 +146,7 @@ python3 scripts/setup_workbench.py scaffold --mode edit --out /tmp/edit-scaffold
 - `step_links[]`: `sequence/branch/merge/recycle/waste`。
 - 前四类（除 recycle）推进顺序，recycle 回到较早顺序；所有端点必须存在。
 - `milestones[]`: `id/at/label/source`。
-- 拓扑层级从左到右（可改 `rankdir`）；同层分支分行，多个分支/合流按对端位置分配边界连接点，回流为外侧弧线或正交通道，里程碑为菱形，阶段有文字和色块图例。
+- 拓扑层级从左到右；同层分支分行，回流为弧线，里程碑为菱形，阶段有文字和色块图例。
 
 ### 5.4 数据映射
 
@@ -188,7 +177,7 @@ python3 scripts/setup_workbench.py scaffold --mode edit --out /tmp/edit-scaffold
 - 主交付：`setup.svg`、`setup.png`、`setup.pdf`；
 - 可复跑规格：`setup_spec.json`；
 - 证据：`mapping.json`、`source_manifest.json`；
-- 质量记录：`validation.json`、`render_report.json`（含端口 waypoints、交叉诊断、对比度、导出 SHA-256）、`export_checks.json`；
+- 质量记录：`validation.json`、`render_report.json`、`export_checks.json`；
 - 变更：`changes.json`；
 - Harbor 汇总：`result.json`，包含 `case_id`、原始 `output_contract` 全部字段、`status/sources/uncertainty/changes`。
 
@@ -202,19 +191,17 @@ python3 scripts/setup_workbench.py scaffold --mode edit --out /tmp/edit-scaffold
 
 - 实际文件 SHA-256、PDF 页定位、文本行定位和 JSON 字符串定位；
 - 唯一 ID、命名端口、边端点、显式方向、路线顺序、回流/非回流环、里程碑、图例；
-- 拓扑层级布图、四向 `rankdir`、重心排序、端口到端口箭头、正交障碍绕路、曲线/直线模式、外侧回流、分支/合流/废料几何；
-- 节点边界/重叠、实际文字像素边界、节点标签适配、默认文字 4.5:1 对比、跳过边检查；边交叉/节点相交保留非致命警告供预览复核；
-- 真实 SVG 文本/层、PNG 解码/非空/尺寸、PDF 打开/页信息/嵌入字体/首页重渲染；固定 SVG ID 盐并去除可变日期，回归比较跨进程三种导出 SHA-256；
-- 外部 SVG 原子编辑、非目标保留和转换尝试记录；有效栅格 PDF 与可编辑 SVG 并存时明确记录 raster-only 警告而不过度降级；
+- 拓扑层级布图、分支分行、端口到端口箭头、曲线回流；
+- 节点边界/重叠、实际文字像素边界、节点标签适配、跳过边检查；
+- 真实 SVG 文本/层、PNG 解码/非空/尺寸、PDF 打开/页信息/嵌入字体/首页重渲染；
+- 外部 SVG 原子编辑、非目标保留和转换尝试记录；
 - 缺 spec、缺材料、quote 失败、导出不完整、无法判断分别形成诚实状态。
 
 ### 限制
 
 - 不自动判断实验方案合理性，不把结构检查当科学审查。
-- 复杂拓扑仍可能需要显式坐标、人工可读性调整或拆图；A* 是确定性启发式路由，不保证任意图全局无交叉。直线/曲线模式可能留下警告，必须看实际预览。
-- 新建图导出字节稳定性以同一运行环境、工具与字体版本为边界，不承诺跨平台哈希一致；外部 SVG 转换器只记录实际哈希，不保证字节稳定。运行耗时和完成时间等非图稿元数据本来就会变化。
-- 公开方法资料仅按 `REFERENCES.md` 记录的搜索摘要应用；原页全文抓取失败，不声称全文审阅或完整 WCAG/期刊认证。
-- 外部 SVG 的转换质量取决于运行时渲染器；某些 ImageMagick PDF 是栅格 PDF。编辑模式下，如果 PDF 可打开、重渲染非空且可编辑 SVG 另附，无字体对象会作为 raster-only 限制记录而不是误判 partial；含实际未嵌入字体、打不开或空白仍失败。新建矢量图仍要求字体嵌入。
+- 复杂拓扑仍可能需要显式坐标、人工可读性调整或拆图；不会自动产出任意复杂机制图的完美排版。
+- 外部 SVG 的转换质量取决于运行时渲染器；某些 ImageMagick PDF 是栅格 PDF，字体检查不通过时会保持 `partial`。
 - SVG 编辑器不支持隐式任意增删子树、嵌套多文本整体重写或 Office 保真编辑。
 - 不做未声明的数据拟合、单位换算、统计推断或图间比较。
 
@@ -224,7 +211,7 @@ python3 scripts/setup_workbench.py scaffold --mode edit --out /tmp/edit-scaffold
 python3 -m unittest discover -s tests -v
 ```
 
-测试在临时目录生成自己的文本、CSV、PDF 和 SVG，使用真实子进程调用 `run`，覆盖：新建装置、复杂路线、命名端口障碍绕行与外侧回流、四向布局语义中的 TB 实跑、曲线/正交/直线导出、长标签不截断、文字对比度、交叉警告不降级、跨进程布局及 SVG/PNG/PDF 字节稳定、CSV/PDF 证据、数值错配、错误端口、来源不符、SVG 精确编辑与原子回滚、契约缺字段、缺 spec 失败、unjudgeable，以及实际 SVG/PNG/PDF 检查。
+测试在临时目录生成自己的文本、CSV、PDF 和 SVG，使用真实子进程调用 `run`，覆盖：新建装置、复杂路线、重复运行布局稳定、CSV/PDF 证据、数值错配、错误端口、来源不符、SVG 精确编辑与原子回滚、契约缺字段、缺 spec 失败、unjudgeable，以及实际 SVG/PNG/PDF 检查。
 
 修改脚本后至少：
 

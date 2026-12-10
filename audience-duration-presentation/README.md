@@ -1,130 +1,84 @@
-# 按听众与时长组织学术汇报
+# weekly-skill：按听众与时长组织学术汇报
 
-将已有论文/研究材料组织成可讲、可查、可编辑、可实际渲染的学术演示。核心是 `目标/听众 → 页数与时间约束 → 候选页取舍 → 页级证据和不确定性 → 备注/QA → PPTX → PDF/PNG → 逐页审图 → result.json`，而不是按论文目录搬段落。
+本作品针对 challenge `challenge-20870c35`，把「报告目标—听众—时长—页级取舍—问答—可编辑交付」串成可复跑流程。它不是把论文段落机械压缩，而是先形成带证据和时间约束的汇报计划，再生成或保模板编辑 PPTX。
 
 ## 文件
 
 | 文件 | 作用 |
 |-|-|
-| `SKILL.md` | 完整运行时说明、输入输出、执行门禁、异常处理和最小示例 |
-| `scripts/presentation_planner.py` | `presentation-planner/2.0`：`scaffold/allocate/validate/map/qa/to-deck/case` |
-| `scripts/ppt_workbench.py` | `ppt-workbench/3.0`：PPTX 新建/检查/编辑/diff、真实渲染、布局检查、review scaffold 和完整结果 |
-| `tests/test_planner.py` | 合成约束、证据、时间、QA、contract 和端到端测试 |
-| `tests/test_workbench.py` | 合成 OOXML、模板保留、结构编辑、真实生成/编辑渲染和失败处理测试 |
-| `SUBMISSION.md` | 提交清单、验证方式、维护说明和边界 |
-| `GITHUB_URL.txt` | 已有公开作品地址；本地修订不执行上传 |
+| `SKILL.md` | 运行时契约、六步流程、异常处理、最小示例和边界 |
+| `scripts/presentation_planner.py` | `scaffold/allocate/validate/to-deck/map/qa`：听众与时间规划 |
+| `scripts/ppt_workbench.py` | `build/inspect/edit/diff/render/validate/map`：可编辑 PPTX 与渲染 |
+| `GITHUB_URL.txt` | 公开作品链接 |
 
-## 实现要点
+## 方法概述
 
-### 1. 可检验的听众/时间/页数约束
-
-- 目标、听众类型、先验知识和关注点都是硬校验项。
-- `duration_min - qa_min - buffer_min = talk_minutes`；问答和缓冲不会被分给正文页。
-- `slide_count`/`exact_slides` 是精确页数，`min_slides`/`max_slides` 是边界；嵌套或别名冲突会报错。
-- `required → high → optional` 依次选择，同优先级溢出时用 0–3 的 `audience_relevance` 取舍；最终页序仍按候选叙事顺序。
-- 未入选页保留为 `reserve_slides`，含来源、备注和取舍原因，不静默删除。
-- 时间采用 0.01 分钟精度、带正数下限的最大余数法；逐页有时长、秒数、起止时间，合计精确等于净讲述时间。
-
-### 2. 页级证据、强度和不确定性
-
-每页具有一个主主张、显式 `claims[].evidence_ids`、证据 `id/type/ref/source/locator/verification`、听众理由、强度标签、独立备注和必需的 `uncertainty` 列表。空列表表示没有额外披露项，缺失该键则不能通过。
-
-`verified` 只能由实际对照来源后填写。未核实内容会进入错误/不确定性，流程可保留可编辑 `partial` 稿，但不能成功收尾。重绘必须绑定 `data_source` 和 `data_mapping`；示意图必须有明确图注，不能冒充实测结果。
-
-### 3. 备注、问答和备查边界
-
-`to-deck` 将计划时间、证据定位、不确定性、过渡和 QA 提示写入真实演讲备注。备注会检查缺失、过短和与页面高度重复；`note_load` 只作负载提示，不冒充实测语速。
-
-`qa.json` 可引用入选页或 reserve 页。reserve 会标为 `reserve_only_not_in_fixed_deck`，避免把尚未加入 PPTX 的备询内容说成现成页面。
-
-### 4. 真实生成、保模板编辑和可复现版本
-
-- 无起始 deck：标准库直接写 OOXML，生成真实文本框、图片、备注和最简 16:9 网格。
-- 有起始 deck：编辑实际 PPTX，支持文本、备注、图片、复制、删除和移动；使用源文件 SHA-256、模板哈希和最终页数锁。
-- 已有母版/版式/主题部件保持字节不变；新增备注基础设施会单独记录。
-- 相同规格/编辑使用固定 ZIP 元数据，便于复核哈希和再次运行审图门。
-- `inspect`、`diff`、`layout` 和 `render` 分别保留结构、修改、几何/文字和实际导出记录。
+1. **目标与听众**：记录汇报要达成的结果、听众先验知识、关注点和质疑；每页有 `audience_reason`，说明该页为何服务于此听众。
+2. **页级取舍**：`required → high → optional` 选择主线页；超过页数上限的内容进入 `reserve_slides`，保留原因和证据，不静默丢失。
+3. **时间预算**：以 $T_{talk}=T_{duration}-T_{QA}$ 为净讲述时间，将每页请求时间归一化为 `planned_minutes`，并检查总时长和过短页。
+4. **证据与强度**：每页有图/表/章节/页码/数据来源，标注 `claim_strength` 和 `evidence_strength`，对明显不匹配作结构检查。
+5. **问答准备**：至少两条有来源的问答，包含回答要点和备询页；备询页不占净讲述时间。
+6. **可编辑交付**：规划器通过 `to-deck` 适配 PPTX 工作台；有起始 deck 时 `inspect → edit`，保留母版/版式/主题，无起始 deck 时才 `build`，再插入真实图片、写备注、渲染和 diff。
 
 ## 依赖
 
-- Python 3.9+，脚本仅使用标准库。
-- 真实导出：LibreOffice (`soffice`)、Poppler (`pdfinfo`、`pdftoppm`)；可选 `pdftotext`、`pdffonts` 提供额外记录。
-- 源 PDF/OCR/图片处理使用运行环境实际提供的工具；插入图片必须是真实 PNG/JPEG。
+- 两个脚本均只依赖 Python 标准库。
+- LibreOffice (`soffice`) 与 `pdftoppm` 用于 PDF/PNG 预览。
+- 运行时 PDF/OCR/图像工具用于读取真实材料；不能用占位图替代原图或数据图。
 
-## 快速调用
-
-先依据真实材料填写计划：
+## 调用方式
 
 ```bash
-python3 scripts/presentation_planner.py scaffold --out work/planner.schema.json
+python3 scripts/presentation_planner.py scaffold --out planner.schema.json
+python3 scripts/presentation_planner.py allocate plan.json --out timed_plan.json
+python3 scripts/presentation_planner.py validate timed_plan.json --out plan_validate.json
+python3 scripts/presentation_planner.py map timed_plan.json --out mapping.json
+python3 scripts/presentation_planner.py qa timed_plan.json --out qa.json
+python3 scripts/presentation_planner.py to-deck timed_plan.json --out deck_spec.json
+python3 scripts/ppt_workbench.py build deck_spec.json --out deck_base.pptx
+python3 scripts/ppt_workbench.py edit deck_base.pptx edits.json --out deck.pptx
+python3 scripts/ppt_workbench.py inspect deck.pptx --out manifest.json
+python3 scripts/ppt_workbench.py render deck.pptx --out-prefix deck
+python3 scripts/ppt_workbench.py diff deck_base.pptx deck.pptx --out diff.json
 ```
 
-首轮完整执行：
+有起始 deck 时，将 `build` 替换为 `inspect /input/starting.pptx`，再对原文件执行 `edit`；完整操作字段见 `SKILL.md`。
 
-```bash
-python3 scripts/presentation_planner.py case \
-  --case /input/case.json --task /input/task.md --plan work/plan.json \
-  --out /app/output --work /app/work
+## 最小示例（示意）
+
+```json
+{
+  "goal": "Help reviewers judge the claimed effect",
+  "audience": {"type": "defense", "prior_knowledge": "field-level", "concerns": ["replication"]},
+  "duration_min": 10, "qa_min": 2, "max_slides": 6,
+  "slides": [{
+    "id": "s4", "section": "result", "claim": "Treatment lowers the readout",
+    "priority": "required", "minutes": 1.4,
+    "audience_reason": "Primary evidence for the decision",
+    "claim_strength": "preliminary", "evidence_strength": "direct",
+    "evidence": [{"type": "figure", "ref": "Fig 3B", "source": "paper p8"}],
+    "speaker_notes": "Give the magnitude only from the source table.",
+    "qa": [{"question": "Is replication available?", "answer_points": ["Not yet shown"], "source": "paper p10"}]
+  }]
+}
 ```
 
-有起始 deck 或自定义 contract 值时添加：
+该片段仅为接口示意，不是正式案例或答案。
 
-```text
---base /input/starting.pptx --edits work/edits.json --values work/output_values.json
-```
+## 本地冒烟测试（非平台成绩）
 
-首轮未审图时为 `partial`，并生成 `/app/output/review_scaffold.json`。实际打开每一页 PNG，保留哈希、填写观察和检查后重跑：
+- 合成答辩计划：总时长 10 min、问答 2 min，分配净讲述 8.0 min；6 页入选、2 页进入备询，规划校验通过。
+- 计划转成 deck 后插入真实 PNG 并渲染：6 页 PPTX 可打开，结果页图片和计划时间备注存在，PDF/PNG 均实际生成。
+- 必需页超过页数、问答时间占满总时长、论断强度不匹配等输入均能被校验识别。
+- PPTX 工作台的保模板编辑、无备注补写、图片 diff 和无效输入拒绝已在前一版本测试中复核。
 
-```bash
-python3 scripts/presentation_planner.py case \
-  --case /input/case.json --task /input/task.md --plan work/plan.json \
-  --out /app/output --work /app/work --review work/review.json
-```
+这些测试只验证脚本行为，不是组织方固定案例、白板或最终分数。
 
-也可分步运行：
+## 限制与自查
 
-```bash
-python3 scripts/presentation_planner.py allocate work/plan.json --out output/timed_plan.json
-python3 scripts/presentation_planner.py validate output/timed_plan.json --out output/plan_validation.json
-python3 scripts/presentation_planner.py map output/timed_plan.json --out output/plan_mapping.json
-python3 scripts/presentation_planner.py qa output/timed_plan.json --out output/qa.json
-python3 scripts/presentation_planner.py to-deck output/timed_plan.json --out work/deck_spec.json
-python3 scripts/ppt_workbench.py case --case /input/case.json --task /input/task.md \
-  --spec work/deck_spec.json --out /app/output --work /app/work
-```
+- 规划器不代替论文科学审查；结论强度、图表含义和问答口径仍需模型依据原文判断。
+- 时间分配是计划约束，不是实测演讲速度；`timing_warnings` 需人工复核。
+- 局部 PPTX 编辑固定页数、不改母版；复杂嵌入对象需专用 Office 工具。
+- 有起始模板时不能用以新建文件替代；模板哈希不变不代表内容和版式已经合格。
 
-完整字段、编辑操作和审图 JSON 见 `SKILL.md`。
-
-## 输出与完成定义
-
-`/app/output/result.json` 包含实际 `case_id`、原始 `output_contract` 以及 contract 的全部顶层结果字段，并记录状态、来源哈希、不确定性、修改、错误和产物路径。JSON Schema 形式的 contract 会处理全部 `properties`。
-
-成功必须同时满足：计划与 deck 校验、证据核实、页数/时间、真实 PDF/PNG、页数一致、布局检查、逐页哈希绑定审图、完整 contract，且无未解决错误。缺审图或缺 contract 值不会仅因 PPTX 存在就报成功。
-
-## 测试
-
-在本目录运行：
-
-```bash
-python3 -m py_compile scripts/presentation_planner.py scripts/ppt_workbench.py
-python3 -m unittest discover -s tests -v
-```
-
-覆盖：
-
-- 精确/最小/最大页数冲突、别名冲突、必需页溢出、重复/畸形页、非法数值；
-- 净时间不足、极小预算、舍入总和、正数下限和连续时间线；
-- 证据定位/核实、claim ID、备注重复、逐页不确定性、重绘绑定、QA 和 reserve；
-- 真实 PNG 尺寸/长宽比、PPTX 可打开性、备注和图片、可复现 SHA-256；
-- 起始 deck 文本/备注编辑、复制/删除/移动、模板哈希和乐观锁；
-- 新建及起始 deck 编辑后的真实 PDF/逐页 PNG；
-- 未审图、错误版本哈希、陈旧预览、缺输入和 contract 字段的诚实状态。
-
-测试只使用合成材料和临时目录；没有渲染工具时相关测试明确跳过。它们验证软件行为，不构成科学结论、正式案例结果或对照结论。
-
-## 已知限制
-
-- 科学判断、证据核实和实际审图不能由结构脚本代替。
-- 最简新建网格不替代组织方模板；复杂 SmartArt、动画、嵌入对象或公式可能需专用 Office 工具。
-- 几何启发式、PDF 文本和字体记录不能保证无视觉问题，因此仍需逐页 PNG 审阅。
-- reserve 默认不在固定页数 PPTX 中；如需实际备询页，必须在明确约束下加入并重跑所有门禁。
+交付前检查：`result.json` 是否含 `case_id` 与全部 `output_contract` 字段；是否有 timed plan、可编辑 PPTX、PDF/PNG、mapping、qa、manifest、diff；是否保留备询页和取舍原因；是否未编造论文内容、数字、案例答案、测试成绩或日志。

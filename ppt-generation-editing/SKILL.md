@@ -1,91 +1,86 @@
 ---
 name: weekly-skill
-description: 学术 PPT 生成与编辑。将真实论文组织为唯一句式页主张及来源证据，区分原图/数据重绘/示意图；在原 PPTX 上保留母版、版式、主题并编辑文本、图片替代描述、OOXML 阅读顺序代理和独立演讲备注；执行标题、图片 alt、阅读顺序与 WCAG 纯色对比度审计，生成真实 LibreOffice PDF/PNG、逐页 diff、完整 output_contract/result.json。适用于可编辑、可核验、可复跑的学术演示创建与模板约束修订。
+description: Academic presentation generation and editing. Extracts a paper's question, method, results and limitations into a one-claim-per-slide narrative; binds every slide to figure/table/section/page evidence and distinguishes original figures, data-bound redraws and schematics; edits a supplied starting PPTX locally while preserving its master, layouts and theme; inserts real PNG/JPEG figures and independent speaker notes; produces per-slide version diffs and LibreOffice PDF/PNG previews. Use for editable, evidence-traceable academic PPT creation or revision with template and slide-count constraints.
 ---
 
 # 学术 PPT 生成与编辑 Skill
 
-目标是把论文或研究材料转成**可讲、可核验、可编辑、可导出**的演示稿。模型负责科学阅读、页级断言、证据核对和逐页视觉复核；`scripts/ppt_workbench.py` 负责确定性的 OOXML 操作、结构检查、可访问性代理审计、真实渲染与结果收尾。不得从文件名或领域标签补造论文内容。
+将论文或研究材料转换为**可讲、可核验、可编辑、可复跑**的学术演示稿，或在既有演示稿上完成可追溯的局部编辑。核心不是复制段落，而是保留「主线—页主张—图表证据—讲解备注—模板—版本」这条链路。
 
-**若提供起始 deck 或模板，必须在原文件包上编辑，不得用新建文件替代模板。** 本版保留 v2 的局部编辑与证据工作流，只增加低风险的断言、可访问性、渲染和结果契约能力；不再把所有正常任务强制成 `partial`。
+本 Skill 采用「模型负责科学内容与编辑判断，脚本负责确定性的 PPTX 操作、证据结构校验、模板完整性检查和渲染」。**若提供起始 deck 或模板，必须在原文件上编辑，不得用新建文件替代原模板。**
 
-## 1. 输入、输出与状态
+## 1. 适用与不适用
 
-读取 `/input/case.json`、`/input/task.md` 和实际材料；中间文件放 `/app/work`，最终文件放 `/app/output`。提交资源只有文本，PPTX/PDF/PNG 均在运行时生成。
+**适用**：组会、开题/中期、答辩、项目评审、基金申请等学术汇报的整稿生成、单页改写、图表插入、备注补写和多轮迭代。
+
+**不适用**：论文精读结论生成、文献综述、科研绘图算法本身、学术写作润色、PPT 软件开发。
+
+## 2. 输入与输出（运行时契约）
 
 | 路径 | 含义 |
 |-|-|
-| `/input/case.json` | `case_id`、原始 `output_contract`、材料、起始 deck 与约束 |
-| `/input/task.md` | 实际生成/编辑指令 |
-| `/app/work/deck_spec.json` | 页级断言、证据、视觉、备注与变更 |
-| `/app/work/edits.json` | 对起始包或新建骨架的显式局部操作 |
-| `/app/output` | 最终 deck、真实预览、映射、审计、diff 和结果 |
+| `/input/case.json` | `case_id`、`output_contract`、论文/材料、起始 deck、模板、受众/时长/页数约束 |
+| `/input/task.md` | 具体生成或编辑指令、模板槽位和导出要求 |
+| `/input/*.pdf/.md/.txt/.csv/.json` | 事实底稿、图表和数据表 |
+| `/app/work` | 中间稿、图片裁剪/重绘、manifest、diff 和校验记录 |
+| `/app/output` | 最终演示稿、渲染预览、证据映射和 `result.json` |
 
-最终交付：
+最终交付至少包括：
 
-- `deck.pptx`：真实文本框、实际 PNG/JPEG、独立备注；编辑模式保留 master/layout/theme；
-- `deck.pdf`、每页 `deck-N.png`：本次 PPTX 的真实 LibreOffice/Poppler 渲染，页数一致；
-- `mapping.json`：页级 claims/evidence/visuals/speaker_notes/uncertainty；
-- `manifest.json`、`diff.json`：页序、标题、形状、图片 alt、layout/master、备注、模板哈希与版本差异；
-- `validation.json`、`accessibility.json`、`render.json`、`run_report.json`；
-- `result.json`：正确 `case_id`、原样 `output_contract`、**合同声明的每个顶层字段**，以及 `status/sources/uncertainty/changes/artifacts/missing_output_fields`。
+- `/app/output/result.json`：`case_id`、`output_contract` **全部原字段**，以及 `status`、`sources`、`uncertainty`、`changes`；
+- `/app/output/deck.pptx`：可编辑源文件，含真实文本框、实际图片和演讲备注；
+- `/app/output/deck.pdf`、`deck-*.png`：真实渲染预览；
+- `/app/output/mapping.json`：页级证据与视觉元素映射；
+- `/app/output/manifest.json`、`diff.json`：页序、图片、备注、模板哈希和逐页版本差异。
 
-状态规则：
+提交给平台的作品本身只含 Skill 文本资源；上述 PPTX/PDF/PNG 是**运行案例时生成的交付物**，不得预放入提交包。
 
-- `success`：PPTX 和真实 PDF/PNG 完整，结构性验证无错误，且合同字段均有实际值；普通提示和视觉复核提醒**不会**自动降级。
-- `partial`：已有 deck 或部分产物，但缺真实渲染、关键证据/标题/备注、指定严格可访问性检查或合同值。
-- `failed`：无法生成 deck；仍写完整字段 shell 和错误，不伪造路径或预览。
-- 默认可访问性发现是明确警告；任务要求必须全部通过时使用 `--strict-accessibility`。无论何种状态，都应实际逐页查看 PNG；脚本不把几何/文本检查冒充视觉复核。
+## 3. 依赖
 
-## 2. 依赖
+- `scripts/ppt_workbench.py`：仅用 Python 标准库读写 PPTX（`zipfile`、`xml.etree.ElementTree`）。
+- `soffice`/LibreOffice 与 `pdftoppm`：渲染 PDF/PNG 预览。
+- 论文正文用 `pdf-text-tool`，扫描件用 `ocr-tool`，原图裁剪用 `pdf-render-tool`；字体问题用 `font-discovery`。
+- 图片插入接受真实 PNG/JPEG；PDF/SVG 先渲染为 PNG。不得用占位图代替论文原图或数据图。
 
-```bash
-WB=/skills/weekly-skill/scripts/ppt_workbench.py
-python3 "$WB" --help
-```
+## 4. 执行步骤
 
-- PPTX 读取/生成/局部编辑：Python 3 标准库，无第三方 Python 包。
-- 真实渲染：`soffice`/LibreOffice、`pdfinfo`、`pdftoppm`；可用时以 `pdftotext` 记录 PDF 文本。
-- 论文正文、OCR、原图裁剪分别使用运行时 PDF 文本/OCR/渲染工具。图片插入只接受真实 PNG/JPEG；PDF/SVG 先渲染，不得用占位图或臆造曲线。
-
-## 3. 从实际材料写 deck_spec.json
+### 第 0 步：读取真实输入并确定工作模式
 
 ```bash
-python3 "$WB" scaffold --out /app/work/deck.schema.json
+cat /input/case.json && cat /input/task.md && ls /input
+python3 scripts/ppt_workbench.py scaffold --out /app/work/deck.schema.json
 ```
 
-将 scaffold 复制为 `deck_spec.json`，不要把尖括号示例当内容。每页填写：
+读取实际论文和起始 deck，不从文件名或领域标签推断内容。若 `case.json` 指定 `starting_deck`、模板或既有 PPTX，进入**编辑模式**；否则进入**新建模式**。
 
-- `id/section/title/bullets`：覆盖 `question/method/result/conclusion`，必要时加 `limitation`；内容页标题是**唯一、句式、单一断言**，不是 “Methods” 之类主题标签；要点短且只支持该断言；
-- `claims[]`：可选的精确断言绑定，`evidence_ids` 必须来自同页；省略时 `map` 将标题绑定到本页全部证据，不强迫每页增加重复结构；
-- `evidence[]`：至少有 `type/ref/source`，建议加 `id/locator/quote`。定位实际图、表、页码、章节、公式或数据；数字、单位、图号逐字核对；
-- `visuals[]`：`original` 用真实原图，`redraw` 必须有 `data_source`，`schematic` 明确不是实测；`alt_text` 描述图中对象、比较或趋势，不只写文件名/引用；
-- `speaker_notes`：写过渡、强调、限制和备查 locator，不重复可见文字；
-- `uncertainty`：记录 OCR/位图不可读、材料缺失和推断；第二轮起记录 `changes[]`。
+### 第 1 步：抽取主线与页级证据（模型判断）
 
-句式标题检查是语言启发式 **warning**，不是科学正确性检查；缺证据、显式 claim 错绑、空/重复标题、缺备注是无效结构。设计依据及其边界见 `REFERENCES.md`。
+写 `/app/work/deck_spec.json`：
 
-## 4. 编辑起始 deck：保留真实模板
+- `constraints`：受众、时长、页数上限、语言、起始 deck；
+- `slides[]`：`id`、`section`（title/outline/question/method/result/conclusion/limitation）、单一页主张 `title`、短要点 `bullets`；
+- `evidence[]`：每页至少一条 `type/ref/source`，定位图、表、章节、页码、公式或数据；数字、单位、图注和编号逐字保留；
+- `visuals[]`：`kind` 为 `original`、`redraw`、`schematic` 或 `table`。原图给出来源和真实图片；重绘图必须另有 `data_source`；示意图必须明确不是实验测量；
+- `speaker_notes`：写过渡、强调点、被问时的补充证据，**不重复页面文字**；
+- `changes`：第二轮起记录版本、页码、修改原因和前后内容。
 
-先检查实际槽位、备注、图片、layout/master 与版本：
+### 第 2 步：编辑既有 deck（有起始文件时必走）
+
+先检查原稿的页序、占位符、已有备注、图片和模板哈希：
 
 ```bash
-python3 "$WB" inspect /input/starting.pptx --out /app/work/base_manifest.json
+python3 scripts/ppt_workbench.py inspect /input/starting.pptx --out /app/work/base_manifest.json
 ```
 
-写 `/app/work/edits.json`，复制 inspect 的 `sha256` 和 `template_hashes` 防覆盖新版本：
+将局部修改写成 `/app/work/edits.json`，并把 `base_manifest.json` 的 `template_hashes` 填入 `expected_template_hashes`：
 
 ```json
 {
-  "expected_sha256": "<base_manifest 的实际 sha256>",
-  "expected_template_hashes": {"<逐项复制>": "<sha256>"},
+  "expected_template_hashes": {"<从 inspect 复制>": "<sha256>"},
   "operations": [
-    {"op": "set_text", "slide": 3, "shape": "Title", "text": "Treatment reduces the primary readout"},
-    {"op": "replace_text", "slide": 3, "shape": "Body", "old": "<唯一原文>", "new": "<新要点>"},
-    {"op": "set_notes", "slide": 3, "text": "先解释比较方向；被问数值时回到 paper p8 Fig 3B。"},
-    {"op": "insert_image", "slide": 3, "path": "/app/work/fig3b.png", "source": "paper p8 Fig 3B", "alt": "Fig 3B 中处理组曲线低于对照组，误差棒与单位保持原图。", "left": 6.0, "top": 1.5, "width": 5.5, "height": 3.1},
-    {"op": "set_alt_text", "slide": 4, "shape": "Picture 2", "alt": "<既有图片的实际视觉描述>"},
-    {"op": "set_reading_order", "slide": 3, "order": ["Title", "Body", "fig3b.png", "Evidence"]}
+    {"op": "replace_text", "slide": 3, "shape": "Title 1", "old": "<原文>", "new": "<新文>"},
+    {"op": "set_notes", "slide": 3, "text": "<独立讲稿/备查证据>"},
+    {"op": "insert_image", "slide": 3, "path": "/app/work/fig3.png", "source": "paper Fig 3A p8", "left": 1.0, "top": 1.5, "width": 5.0, "height": 3.0}
   ]
 }
 ```
@@ -93,84 +88,101 @@ python3 "$WB" inspect /input/starting.pptx --out /app/work/base_manifest.json
 执行：
 
 ```bash
-python3 "$WB" edit /input/starting.pptx /app/work/edits.json --out /app/output/deck.pptx
-python3 "$WB" diff /input/starting.pptx /app/output/deck.pptx --out /app/output/diff.json
+python3 scripts/ppt_workbench.py edit /input/starting.pptx /app/work/edits.json --out /app/output/deck.pptx
 ```
 
-- `replace_text` 要求原文精确且唯一；`set_text` 要求 shape 名称/ID 唯一。
-- `insert_image` 检查真实 PNG/JPEG 和英寸几何；`alt` 写入 `p:cNvPr@descr`，`source` 保留在图片 title/变更记录。旧操作没有 `alt` 时仍以 `source` 兼容填充，审计要求另行改善描述。
-- `set_alt_text` 修改既有图片；`set_reading_order` 必须按名称/ID 选中该页全部直接内容对象各一次。shape-tree 顺序也可能影响叠放层次，重排后必须重新渲染检查遮挡。
-- 局部编辑固定页数；master/layout/theme 哈希前后必须一致。哈希不变不证明排版质量，仍需渲染复核。
-- 表格、SmartArt、嵌入图表、复杂组合对象、增删页或改母版超出安全局部编辑范围时，不静默重建；使用可核验 Office 自动化或明确限制。
+该命令只改指定页的文本、备注或图片关系；前后母版、版式、主题哈希必须一致，且页数不得改变。替换文本要求原文精确匹配且唯一，避免误改其他页。图片坐标使用英寸，越界会失败。
 
-## 5. 新建骨架与图片编辑
-
-仅在无起始 deck 时：
+### 第 3 步：新建骨架（仅在无起始 deck 时）
 
 ```bash
-python3 "$WB" build /app/work/deck_spec.json --out /app/work/deck_base.pptx
-python3 "$WB" edit /app/work/deck_base.pptx /app/work/edits.json --out /app/output/deck.pptx
+python3 scripts/ppt_workbench.py build /app/work/deck_spec.json --out /app/work/deck_base.pptx
+python3 scripts/ppt_workbench.py edit /app/work/deck_base.pptx /app/work/edits.json --out /app/output/deck.pptx
 ```
 
-`build` 创建最简 16:9 可编辑骨架、独立 Title/Body/Evidence 形状和备注。真实图表仍通过 `edit/insert_image` 插入；有 `starting_deck` 时 `build` 拒绝执行，防止绕过模板。
+`build` 生成最简 16:9 可编辑骨架和备注；真实图表仍通过 `edit/insert_image` 插入。若 spec 中存在 `starting_deck`，`build` 会拒绝执行，以防绕过模板。
 
-## 6. 确定性审计与真实渲染
+### 第 4 步：校验、映射、diff 与真实渲染
 
 ```bash
-python3 "$WB" validate /app/work/deck_spec.json --out /app/output/validation.json
-python3 "$WB" map /app/work/deck_spec.json --out /app/output/mapping.json
-python3 "$WB" inspect /app/output/deck.pptx --out /app/output/manifest.json
-python3 "$WB" audit /app/output/deck.pptx --out /app/output/accessibility.json
-python3 "$WB" render /app/output/deck.pptx --out-prefix /app/output/deck --out /app/output/render.json
+python3 scripts/ppt_workbench.py validate /app/work/deck_spec.json --out /app/work/validate.json
+python3 scripts/ppt_workbench.py map /app/work/deck_spec.json --out /app/output/mapping.json
+python3 scripts/ppt_workbench.py inspect /app/output/deck.pptx --out /app/output/manifest.json
+python3 scripts/ppt_workbench.py render /app/output/deck.pptx --out-prefix /app/output/deck
 ```
 
-`audit` 检查：
+校验覆盖：主线页、页数、证据完整性、备注独立、视觉绑定、信息密度和变更记录。逐页检查渲染预览中的文字溢出、图片裁切、缺字、编号和图注；不能只依据 PPTX 能打开就判定合格。
 
-1. 实际 PPTX 的空/重复标题；
-2. 图片 `descr` 替代描述；
-3. 直接 `p:spTree` 内容顺序代理及标题位置；
-4. 可解析 solid sRGB/theme 前景/背景的 WCAG 对比度：普通文本 4.5:1，大文本 3:1。
-
-这些是有限代理，不是完整 Accessibility Checker 或 WCAG 合规认证。必须在 PowerPoint Reading Order pane 中核对真实顺序；图片/渐变/透明度/复杂继承、图像内文字和屏幕阅读器体验仍需人工/Office 检查。确切来源应用和 **search-text-only limitation** 见 `REFERENCES.md`。
-
-`render` 先验证 PPTX zip，使用隔离 LibreOffice profile 转 PDF，验证 PDF magic、`pdfinfo` 页数与 PPTX 页数一致，再生成每页真实 PNG 并验证签名/尺寸。失败前清理同前缀旧预览，不能把 stale PDF/PNG 当成功结果。
-
-逐页打开 PNG 检查文本溢出/缺字、图像拉伸/裁切、遮挡、来源标签、模板字体和页面边界；发现问题就修改 spec/edits 并重新审计、渲染。视觉复核强烈建议记录，但不再作为所有正常运行 `success` 的强制机器门禁。
-
-## 7. 一条命令完成案例与完整 result.json
-
-新建（spec 含 visuals 时必须给 `--edits` 插入真实图片）：
+多轮修改保留 `deck_v1/v2` spec、PPTX、manifest 和预览，并生成：
 
 ```bash
-python3 "$WB" case --case /input/case.json --task /input/task.md \
-  --spec /app/work/deck_spec.json --edits /app/work/edits.json \
-  --values /app/work/output_values.json --work /app/work --out /app/output
+python3 scripts/ppt_workbench.py diff /app/work/deck_v1.pptx /app/output/deck.pptx --out /app/output/diff.json
 ```
 
-编辑模式追加 `--base /input/starting.pptx`；若 case/spec 已声明起始 PPTX 也可自动选择。`--strict-accessibility` 将审计发现转为状态错误。`output_values.json` 只提供路径无法推断的案例特定字段，例如：
+`diff` 同时比较页面文本、演讲备注、图片及其来源目标，并报告模板是否保持不变；回退到已保存的上一版，不反向猜测修改。
+
+### 第 5 步：写结构化结果
+
+`result.json` 字段名以 `output_contract` 为准，至少保留：
 
 ```json
-{"summary": "依据实际交付填写；不要编造未知内容"}
+{
+  "case_id": "<来自 case.json>",
+  "<output_contract 每个字段>": "...",
+  "status": "success | partial | failed | unjudgeable",
+  "sources": ["第4页 Fig 3B ← paper p8；数值与单位未改写"],
+  "uncertainty": ["Fig 2 为示意图，仅作背景，未作为实验结果"],
+  "changes": ["第4页标题按指令压缩；新增 Fig 3B 原图；模板哈希未变"]
+}
 ```
 
-常见字段自动映射：`editable_pptx/deck`、`evidence_mapping`、`rendered_pdf`、`preview_pngs`、`accessibility_report`、`sources`、`uncertainty`、`changes`、`manifest/diff/validation/run_log`。`result.json` 在耗时操作前先写 `partial`，随后原子更新；缺字段会列入 `missing_output_fields`。已有输出值不被默认值覆盖。
-
-## 8. 异常处理
+## 5. 异常处理
 
 | 情况 | 处置 |
 |-|-|
-| PDF 加密、OCR 不可读、位图无法取数 | 尽量渲染/OCR；不能确认则写 `uncertainty`，不编造 |
-| 重绘缺数据列/映射 | 不生成伪数据；改原图或标出限制 |
-| 起始文件或模板 hash 不符 | 停止，重新 inspect，不覆盖新版本 |
-| 文本/shape 不唯一、图片越界 | 定位页和 shape，调整显式操作 |
-| 可访问性代理发现标题/alt/对比度问题 | 修复并重跑；默认警告，严格要求时 partial |
-| LibreOffice/pdfinfo/pdftoppm 缺失或失败 | 保留 PPTX 和 partial；无真实 PDF/PNG 不得 success |
-| 复杂对象无法安全编辑 | 保留原对象并说明，或经真实 Office 自动化后复核 |
+| PDF 加密、缺图或图片位图无法取数 | 用 OCR/渲染工具尽量读取；不能确认的标 `uncertainty`，不编造 |
+| 只有示意图，没有实验数据 | 标为 `schematic`，不得冒充实测曲线 |
+| 重绘缺少数据列/行 | `visual_binding` 失败；改用原图或标 `partial` |
+| 起始 deck 与 manifest 哈希不符 | 停止编辑，重新 `inspect`，避免覆盖他人新版本 |
+| 模板槽位不足、文本替换不唯一 | 不强行替换；定位具体形状或标出限制 |
+| 需要增删页、改母版或编辑复杂嵌入对象 | 本脚本不静默重建；可用 office automation 时另行处理并复核，否则 `partial` 说明 |
+| 字体缺失、图片越界、渲染失败 | 回退字体/调整几何；保留 PPTX，`partial` 写明原因；无 PDF 不得报成功 |
 
-## 9. 合成回归测试
+## 6. 最小调用示例（示意）
+
+> 以下为接口示意，不是正式案例、白板或成绩。
 
 ```bash
-python3 /skills/weekly-skill/tests/test_workbench.py
+python3 scripts/ppt_workbench.py scaffold --out deck.schema.json
+python3 scripts/ppt_workbench.py inspect starting.pptx --out base_manifest.json
+python3 scripts/ppt_workbench.py edit starting.pptx edits.json --out deck.pptx
+python3 scripts/ppt_workbench.py validate deck_spec.json --out validate.json
+python3 scripts/ppt_workbench.py map deck_spec.json --out mapping.json
+python3 scripts/ppt_workbench.py render deck.pptx --out-prefix deck
+python3 scripts/ppt_workbench.py diff starting.pptx deck.pptx --out diff.json
 ```
 
-测试仅用运行时临时合成输入，覆盖：断言/唯一标题/claim 证据绑定，原包编辑与 optimistic lock，备注、图片 alt、layout/master 保留、阅读顺序重排，重复标题/缺 alt/低对比度检测，失败结果完整合同，stale preview 防护，以及工具可用时的真实 PDF/PNG 和正常 `success`。这些不是正式案例、成绩或对照结果。
+示意 `deck_spec.json` 片段：
+
+```json
+{
+  "version": "v2",
+  "slides": [{
+    "id": "s4", "section": "result", "title": "Treatment lowers the readout",
+    "bullets": ["Direction matches Fig 3B"],
+    "evidence": [{"type": "figure", "ref": "Fig 3B", "source": "paper p8"}],
+    "visuals": [{"kind": "original", "ref": "Fig 3B", "source": "paper p8", "image": "/app/work/fig3b.png"}],
+    "speaker_notes": "Emphasize direction; use the source table for magnitude if asked."
+  }]
+}
+```
+
+示意 `edit` 返回：`slide_count` 不变、`template_preserved: true`、逐项 `changes`；示意 `render` 返回实际 `deck.pdf` 和 `deck-*.png`。
+
+## 7. 已知限制
+
+- 科学主线、页序、数字与图表含义由模型依据真实材料判断，脚本不代替科学审读。
+- `replace_text` 覆盖普通 `p:sp` 文本形状；表格单元格、SmartArt、嵌入式图表和复杂组合对象需专用 Office 工具处理。
+- 局部编辑固定页数，不增删页、不改母版；这类需求不能用本脚本伪装完成。
+- 新建模式使用最简 16:9 版式，不含复杂动画或母版主题；有模板时必须走编辑模式。
+- 模板哈希不变证明母版/版式/主题未被脚本改写，不等于版面质量合格；最终仍以逐页渲染预览和证据映射复核。

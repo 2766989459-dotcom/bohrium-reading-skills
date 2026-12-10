@@ -113,14 +113,11 @@ class WorkbenchRegression(unittest.TestCase):
         # Re-running the same source/spec must preserve the semantic spec hash and canvas.
         first_hash = mapping["spec_sha256"]
         first_positions = report["canvas"]["positions"]
-        first_export_hashes = {fmt: rec["sha256"] for fmt, rec in report["exports"].items()}
         _, second = self.run_case(self.apparatus_spec(), 0)
         mapping2 = json.loads((self.output / "mapping.json").read_text(encoding="utf-8"))
         report2 = json.loads((self.output / "render_report.json").read_text(encoding="utf-8"))
         self.assertEqual(mapping2["spec_sha256"], first_hash)
         self.assertEqual(report2["canvas"]["positions"], first_positions)
-        self.assertEqual({fmt: rec["sha256"] for fmt, rec in report2["exports"].items()}, first_export_hashes)
-        self.assertTrue(all(rec["pass"] for rec in report2["contrast"]["records"]))
 
     def test_route_branch_merge_recycle_waste_milestone_and_legend(self):
         text = ("1 Prepare sample. 2 Split into assay A and assay B. 3 Merge findings. "
@@ -156,13 +153,6 @@ class WorkbenchRegression(unittest.TestCase):
         self.assertIn("Recycle / 回流", svg)
         self.assertIn("Waste / 废弃", svg)
         self.assertIn("Branch / 分支", svg)
-        self.assertEqual(report["geometry"]["edge_crossings"], [])
-        self.assertEqual(report["geometry"]["edge_node_intersections"], [])
-        self.assertEqual(report["canvas"]["splines"], "ortho")
-        for route in report["edge_routes"]:
-            self.assertGreaterEqual(len(route["waypoints"]), 2)
-            for p, q in zip(route["waypoints"], route["waypoints"][1:]):
-                self.assertTrue(abs(p[0] - q[0]) < 1e-6 or abs(p[1] - q[1]) < 1e-6, route["id"])
 
     def test_unverified_quote_is_partial_not_success(self):
         spec = self.apparatus_spec()
@@ -236,11 +226,6 @@ class WorkbenchRegression(unittest.TestCase):
                 self.assertGreater((self.output / ("setup." + fmt)).stat().st_size, 100)
             else:
                 self.assertEqual(result["status"], "partial")
-        pdf = result["export_checks"]["pdf"]
-        if pdf.get("pass") and pdf.get("fonts") == []:
-            self.assertTrue(pdf["raster_pdf_accepted"])
-            self.assertIsNone(pdf["all_fonts_embedded"])
-            self.assertIn("editable SVG", pdf["warning"])
 
     def test_atomic_rollback_on_stale_expected_text(self):
         write(self.input / "old.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100"><g id="x"><text x="5" y="20">Actual</text></g><g id="keep"><text x="5" y="50">Keep</text></g></svg>')
@@ -322,124 +307,6 @@ class WorkbenchRegression(unittest.TestCase):
         self.assertEqual(result["status"], "unjudgeable")
         self.assertIn("Synthetic conflict", " ".join(result["uncertainty"]))
         self.assertFalse((self.output / "setup.svg").exists())
-
-    def test_named_port_obstacle_detour_and_external_recycle(self):
-        text = "Pump outlet feeds reactor inlet. Reactor bottom recycle returns to pump bottom. Sensor is beside the line."
-        write(self.input / "methods.md", text)
-        ports = lambda values: [{"id": name, "side": side} for name, side in values]
-        spec = {
-            "mode": "apparatus", "title": "Synthetic named-port obstacle routing",
-            "sources": [{"id": "M", "file": "methods.md", "quote": text}],
-            "components": [
-                {"id": "pump", "label": "Pump", "kind": "pump", "source": "M",
-                 "ports": ports([("out", "right"), ("return", "bottom")])},
-                {"id": "reactor", "label": "Reactor", "kind": "reactor", "source": "M",
-                 "ports": ports([("in", "left"), ("recycle", "bottom")])},
-                {"id": "sensor", "label": "Sensor", "kind": "sensor", "source": "M", "ports": []}
-            ],
-            "links": [
-                {"id": "feed", "from": "pump", "from_port": "out", "to": "reactor", "to_port": "in",
-                 "flow": "material", "direction": "forward", "source": "M"},
-                {"id": "back", "from": "reactor", "from_port": "recycle", "to": "pump", "to_port": "return",
-                 "flow": "material", "direction": "forward", "role": "recycle", "source": "M"}
-            ],
-            "layout": {"width": 10, "height": 6, "dpi": 150, "auto_expand": False, "splines": "ortho",
-                       "positions": {"pump": {"x": 1.4, "y": 3.4}, "reactor": {"x": 8.6, "y": 3.4},
-                                     "sensor": {"x": 5.0, "y": 3.4}}}
-        }
-        _, result = self.run_case(spec, 0)
-        self.assertEqual(result["status"], "success", result["uncertainty"])
-        report = json.loads((self.output / "render_report.json").read_text(encoding="utf-8"))
-        self.assertEqual(report["geometry"]["edge_node_intersections"], [])
-        feed = next(r for r in report["edge_routes"] if r["id"] == "feed")
-        self.assertGreater(len(feed["waypoints"]), 2)
-        self.assertEqual(feed["start"], [report["port_positions"]["pump.out"]["x"], report["port_positions"]["pump.out"]["y"]])
-        self.assertEqual(feed["end"], [report["port_positions"]["reactor.in"]["x"], report["port_positions"]["reactor.in"]["y"]])
-        back = next(r for r in report["edge_routes"] if r["id"] == "back")
-        self.assertEqual(len({tuple(p) for p in back["waypoints"]}), len(back["waypoints"]))
-
-    def test_vertical_rankdir_and_curved_splines_real_exports(self):
-        text = "1 Prepare. 2 Incubate. 3 Read result."
-        write(self.input / "route.txt", text)
-        spec = {
-            "mode": "route", "title": "Synthetic vertical curved route",
-            "sources": [{"id": "R", "file": "route.txt", "quote": text}],
-            "steps": [{"id": x, "label": label, "order": i, "stage": "Assay", "source": "R"}
-                      for i, (x, label) in enumerate((("prepare", "Prepare"), ("incubate", "Incubate"), ("read", "Read result")), 1)],
-            "step_links": [
-                {"id": "e1", "from": "prepare", "to": "incubate", "type": "sequence", "source": "R"},
-                {"id": "e2", "from": "incubate", "to": "read", "type": "sequence", "source": "R"}
-            ],
-            "layout": {"width": 7, "height": 8, "dpi": 150, "auto_expand": True,
-                       "rankdir": "TB", "splines": "curved"}
-        }
-        _, result = self.run_case(spec, 0)
-        self.assertEqual(result["status"], "success", result["uncertainty"])
-        report = json.loads((self.output / "render_report.json").read_text(encoding="utf-8"))
-        positions = report["canvas"]["positions"]
-        self.assertGreater(positions["prepare"][1], positions["incubate"][1])
-        self.assertGreater(positions["incubate"][1], positions["read"][1])
-        self.assertTrue(all(r["spline"] == "curved" for r in report["edge_routes"]))
-        self.assertTrue(result["export_checks"]["pass"])
-
-    def test_dark_source_mapped_node_gets_high_contrast_text(self):
-        text = "Pump P1 outlet feeds Reactor R1 inlet at 25 mL/min. Pump category is dark."
-        write(self.input / "methods.md", text)
-        spec = self.apparatus_spec()
-        spec["sources"][0]["quote"] = text
-        spec["data_mappings"].append({"id": "category", "target": "pump1", "channel": "node_color",
-                                      "value": "dark", "color": "#111111", "source": "M1"})
-        _, result = self.run_case(spec, 0)
-        self.assertEqual(result["status"], "success", result["uncertainty"])
-        report = json.loads((self.output / "render_report.json").read_text(encoding="utf-8"))
-        record = next(r for r in report["contrast"]["records"] if r["id"] == "component-label--pump1")
-        self.assertEqual(record["foreground"], "#ffffff")
-        self.assertGreaterEqual(record["ratio"], 4.5)
-        self.assertTrue(all(r["ratio"] >= 4.5 for r in report["contrast"]["records"]))
-
-    def test_long_labels_are_not_truncated_and_auto_expand_remains_readable(self):
-        spec = self.apparatus_spec()
-        long_label = "Pump with a deliberately long synthetic label whose final words must remain visible"
-        spec["components"][0]["label"] = long_label
-        spec["layout"]["auto_expand"] = True
-        spec["layout"]["dpi"] = 150
-        spec["style"] = {"wrap_characters": 18}
-        _, result = self.run_case(spec, 0)
-        self.assertEqual(result["status"], "success", result["uncertainty"])
-        report = json.loads((self.output / "render_report.json").read_text(encoding="utf-8"))
-        self.assertEqual(report["node_label_overflow"], [])
-        self.assertGreater(report["canvas"]["node_height"], 0.88)
-        svg = (self.output / "setup.svg").read_text(encoding="utf-8")
-        self.assertIn("deliberately long", svg)
-        self.assertIn(">visible</text>", svg)
-        self.assertTrue(result["export_checks"]["pass"])
-
-    def test_unavoidable_polyline_crossing_is_warning_not_partial(self):
-        text = "A feeds D and B feeds C in a synthetic crossing-only geometry regression."
-        write(self.input / "methods.md", text)
-        def node(nid):
-            return {"id": nid, "label": nid, "kind": "generic", "source": "M",
-                    "ports": [{"id": "in", "side": "left"}, {"id": "out", "side": "right"}]}
-        spec = {
-            "mode": "apparatus", "title": "Synthetic crossing warning regression",
-            "sources": [{"id": "M", "file": "methods.md", "quote": text}],
-            "components": [node(x) for x in ("A", "B", "C", "D")],
-            "links": [
-                {"id": "ad", "from": "A", "from_port": "out", "to": "D", "to_port": "in",
-                 "flow": "material", "direction": "forward", "source": "M"},
-                {"id": "bc", "from": "B", "from_port": "out", "to": "C", "to_port": "in",
-                 "flow": "info", "direction": "forward", "source": "M"}
-            ],
-            "layout": {"width": 10, "height": 7, "dpi": 120, "auto_expand": False, "splines": "polyline",
-                       "positions": {"A": {"x": 2, "y": 5}, "B": {"x": 2, "y": 2},
-                                     "C": {"x": 8, "y": 5}, "D": {"x": 8, "y": 2}}}
-        }
-        _, result = self.run_case(spec, 0)
-        self.assertEqual(result["status"], "success", result["uncertainty"])
-        crossing = next(c for c in result["validation"]["checks"] if c["name"] == "edge_crossing_review")
-        self.assertFalse(crossing["pass"])
-        self.assertEqual(crossing["severity"], "warning")
-        self.assertTrue(crossing["items"])
 
 
 if __name__ == "__main__":

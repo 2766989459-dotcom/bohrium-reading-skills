@@ -1,149 +1,95 @@
-# weekly-skill：生物机制与通路图绘制 Skill（5.0）
+# weekly-skill：生物机制与通路图绘制 Skill（3.0）
 
-将机制文本、论文 PDF、CSV/JSON 观察数据或既有 SVG 转为可编辑、可导出、可审计的 pathway 交付。科学实体、关系、方向与区室由模型阅读真实材料后声明；工具检查结构、来源锚点、XML 保留和真实导出，不代替科学评审。
+针对 challenge `challenge-83d4f050` 的可复用绘图、数据导入、结构校验与留痕编辑 Skill。目标是把真实机制材料转换为实体命名正确、相互作用语义明确、区室布局合理、数据编码有单位、来源可回溯的生物机制图，并自动形成完整案例交付。
 
-## 回滚—改进策略
+## 真实迭代记录
 
-| 版本 | 真实分数 | 本版决策 |
+| 版本 | Attempt | 平台结果 |
 |-|-:|-|
-| v1 | 55.6667 | 历史基线 |
-| v2 | 65.3333 | 历史改进 |
-| v3 | 66.6667 | **最佳；先恢复其资源与 JSON-spec 编辑路径** |
-| v4 | 59.0 | **回退；不原样继承强制 source/visual 门槛** |
-| v5 | 未提交、无新分数 | 有选择合并并做低风险语义、布局、可访问性与真实导出改进 |
+| 1.0 | `151489` | 55.6667，最终成绩 |
+| 2.0 | `151700` | 65.3333，最终成绩，较 1.0 提高 9.6666 分 |
+| 3.0 | 本次修订 | 新增完整运行闭环；成绩以新的 Harbor 评测为准 |
 
-用户目标为 80，但没有逐项失分依据，也不保证新版达到该目标。v4 备份保留在工作目录的 `rollback-v4-before-v5`，v3 恢复基线保留在 `baseline-v3-restored`；这些不是 Skill 运行资源。没有改动 `raw-messages.jsonl`，没有 GitHub 上传或提交。
+历史提分只说明上一次修订后的实际结果，不保证 3.0 的分数。平台没有公开逐项失分，因此本轮继续针对评分契约中可确定的完整性和稳定性缺口改进。
 
-## 文件
+## 文件与作用
 
 | 文件 | 作用 |
 |-|-|
-| `SKILL.md` | 完整生成、两类编辑、来源策略、布局、可访问性、导出和状态契约 |
-| `scripts/pathway_workbench.py` | `scaffold/render/validate/map/edit/import-data/check-exports/run` |
-| `tests/test_pathway_workbench.py` | 11 个动态合成回归；不含正式案例、预置答案或平台成绩 |
-| `SUBMISSION.md` | 回滚比较、实质改动、实测范围和限制 |
-| `REFERENCES.md` | 每项网络资料对应的具体改动及未实现范围 |
-| `GITHUB_URL.txt` | 提交目录原有链接配置，未用于上传 |
+| `SKILL.md` | 运行时输入输出、科学判断、数据导入、编辑、完整交付和异常处理 |
+| `scripts/pathway_workbench.py` | `scaffold/render/validate/map/edit/import-data/run` 七个命令 |
+| `README.md` | 方法、真实迭代记录、依赖、回归测试与限制 |
+| `SUBMISSION.md` | 本轮修订依据与验证范围 |
+| `GITHUB_URL.txt` | 本题公开作品链接 |
 
-所有随 Skill 提供的资源均为 UTF-8 文本；运行时生成 SVG/PNG/PDF/DOT。
+## 3.0 新增能力
 
-## 快速开始
+1. **一键案例闭环**：`run` 自动执行校验、来源映射和 SVG/PNG/PDF 渲染，写出 `pathway_spec.json`、`mapping.json`、`validate.json`、`render_report.json` 与 `result.json`。
+2. **契约字段保留**：保留 `case_id` 和 `output_contract` 的每个原字段；标准字段填实际产物路径，案例特有字段从规格的 `result_fields` 获取。缺字段不会编造内容，而是置空、列入不确定性并标为 `partial`。
+3. **源表数值导入**：`import-data` 直接读取 CSV/JSON 的实际列，生成带 `metric/value/unit/source#row` 的编码；非数值、非有限值和不完整行报错，不插值或手工补数。
+4. **重复运行稳定性**：固定 SVG `hashsalt` 并移除 SVG/PDF 动态日期元数据；自动创建嵌套输出目录。相同规格的两次 SVG 渲染可字节级一致。
+5. **额外结构检查**：新增实体 ID 唯一性、数据编码唯一性和显式坐标画布边界检查；布局在没有显式 rank 时利用有向关系推导稳定顺序。
+6. **导出检查进入结果**：检查 SVG/PNG/PDF 非空、SVG 含真实文本以及必要图层；失败记录写入 `render_report.json` 和 `result.json`。
 
-### 1. 生成与完整交付
+## 既有科学绘图能力
+
+- 基因、蛋白、复合物、家族和细胞类型分别记录 canonical、alias、species、kind、role、compartment 和 source。
+- activation、inhibition、phosphorylation、dephosphorylation、ubiquitination、acetylation、methylation、binding、recruitment、transport、containment、cleavage、degradation 具有明确视觉语义。
+- 反向/双向边、反馈弧、证据强度、不确定标记、动态图例和单位色标均由规格驱动。
+- 跨区室非 transport 关系及受体/转录因子区室位置作为生物学复核项，不静默改写。
+- `edit` 对实体、关系、数据、区室、图例和布局记录 reason、before/after 和 source，原规格不被覆盖。
+
+## 依赖
+
+- Python 3.8+、matplotlib（scientific-python）。
+- 读取论文图稿时使用运行时 PDF/OCR 工具；字体回退使用 `font-discovery`。
+- 数据导入只依赖 Python 标准库，不依赖个人文件或未说明服务。
+
+## 推荐调用
 
 ```bash
-python3 scripts/pathway_workbench.py scaffold --mode generate --out pathway_spec.json
-# 模型读取真实材料后填写实体、关系、区室、数据、语义视图和布局
-python3 scripts/pathway_workbench.py validate pathway_spec.json --input-root /input --out validate.json
-python3 scripts/pathway_workbench.py render pathway_spec.json --input-root /input --out-prefix work/pathway
-python3 scripts/pathway_workbench.py run pathway_spec.json \
-  --case /input/case.json --task /input/task.md --input-root /input \
-  --work-dir work --out-dir output
+python3 scripts/pathway_workbench.py scaffold --out pathway.schema.json
 ```
 
-生成真实的分层 SVG、PNG、PDF 和可编辑 DOT，以及 spec、mapping、validate、render/export reports、source manifest、changes 和完整 `result.json`。
+有源数据表时：
 
-### 2. v3 JSON-spec 编辑
+```bash
+python3 scripts/pathway_workbench.py import-data source_data.csv \
+  --entity-column entity --value-column expression \
+  --metric expression --unit fold --source source_data \
+  --entity-map entity_map.json > imported_encoding.json
+```
+
+模型将真实材料转换为 `pathway_spec.json`，并把导入的 `data_encoding` 合并进去。完成后一键交付：
+
+```bash
+python3 scripts/pathway_workbench.py run pathway_spec.json \
+  --case /input/case.json --out-dir /app/output
+```
+
+局部修订：
 
 ```bash
 python3 scripts/pathway_workbench.py edit pathway_spec.json edits.json --out pathway_edited.json
-python3 scripts/pathway_workbench.py run pathway_edited.json \
-  --case /input/case.json --input-root /input --out-dir output
+python3 scripts/pathway_workbench.py run pathway_edited.json --case /input/case.json --out-dir /app/output
 ```
 
-此模式保留 before/after、reason 和 edit history；不是对 supplied SVG 文件的伪装编辑。
+## 本地回归测试（非平台固定案例）
 
-### 3. 实际 supplied SVG 编辑
+合成规格包含 4 个区室、5 个实体、6 条关系和 3 个表达量编码：
 
-```bash
-python3 scripts/pathway_workbench.py scaffold --mode edit --out edit_spec.json
-python3 scripts/pathway_workbench.py edit edit_spec.json --input-root /input \
-  --out-prefix work/edited/pathway --report work/edited/edit_report.json
-```
+- CSV 导入 3 行，数值、单位和行级来源均与源表一致；
+- 完整契约案例自动写出 8 个结果文件，`validation_pass=true`，导出检查全部通过，状态为 `success`；
+- 故意缺少 `export_files/custom_note` 时，两个字段保留为空，状态为 `partial` 并列出待补字段；
+- 相同规格两次 SVG 渲染 SHA256 均为 `44317984c72cce7a742641245c2c38e6ed65567c773578d98bedec5cc0201002`；
+- 实际查看 PNG，确认标题、区室、反馈弧、关系图例、色标和深色节点标签可读。
 
-支持 `set_text`、`set_attribute`、`set_style`、`move`。所有操作按唯一 XML ID 定位并要求 expected-old 保护；默认任一操作失败即全量回滚。成功后比较所有直接 XML 节点和 ID，PNG/PDF 从编辑后的实际 SVG 转换。
+这些测试验证工具行为和交付完整性，不是组织方固定案例、白板或本轮成绩。
 
-### 4. 观察数据导入
+## 限制与自查
 
-```bash
-python3 scripts/pathway_workbench.py import-data /input/values.csv \
-  --entity-column entity --value-column value --unit-column unit \
-  --metric abundance --source TABLE --out imported.json
-```
-
-把 `data_encoding` 与 `sources` 一并合并进规格。每个观察值带行号或 JSON pointer、引文和文件哈希；不完整、非数值、非有限值不会插值或补造。
-
-## 5.0 实质能力
-
-### 语义视图而不伪称合规
-
-- `map_language=custom|activity_flow|process_description|entity_relationship`，兼容 AF/PD/ER 缩写。
-- 语义类型扩展至 activity/process、小分子/代谢物、RNA/DNA、phenotype 等；关系扩展至必要刺激、催化、转录、翻译、解离、转运/转位、状态转换、消耗/生成等。
-- `language_fit_review` 提示 AF/PD/ER 选型，不自动改写生物学。
-- 所有报告明确 `sbgn_compliance_claimed=false`；没有完整 glyph、PD 二分约束、ER hyperedge、完整语义验证或 SBGN-ML。
-
-### 拓扑与布局
-
-- `rankdir=LR|RL|TB|BT`，DAG 部分使用稳定最长路径秩，反馈环不反复累积秩。
-- 区室带随主方向旋转；互惠边、反向边、自反馈和平行边分离。
-- `splines=curved|polyline|ortho|line`；平行/互惠边在需要时使用弧形回退，避免完全重合。
-- `pathway.dot` 保留真实拓扑、方向、区室、rankdir 和 splines，供 Graphviz 继续编辑；Matplotlib 路由不冒充 Graphviz 完整避障。
-
-### 可访问性与真实可编辑导出
-
-- SVG 保持真实 `<text>` 和唯一语义 ID，PDF 使用 TrueType 42；DOT 是额外拓扑源文件。
-- SVG 根含 `role="img"`、`aria-labelledby`、真实 `<title>/<desc>`；实体/关系带语义 data 属性。
-- 标签按 WCAG 相对亮度选择黑/白高对比色；普通图面文字 5–7 pt，优先 Arial/Helvetica。
-- 颜色与箭头/T 端、标签、线型共同编码；不确定边同时使用虚线和 `?`。
-- 图例按实际关系动态补齐；不同指标/单位不共用色标；单值色标明确标记，避免伪造范围。
-
-### 有选择保留 v4，而非复制门槛
-
-默认 `source_policy=advisory`：
-
-- 来源文件、引文、定位、哈希和三态绑定仍完整报告；
-- 缺口进入 `mapping.json`、`source_manifest.json`、`validate.json` 和 `uncertainty`；
-- 普通生成/目标化编辑不会仅因来源或视觉复核缺失而无法交付；
-- 不得把未核验声明表述成已证实事实。
-
-`source_policy=strict` 可恢复来源、引文及值/单位硬门槛。视觉复核未提供时为 `not_provided`，可取得技术 `success`；显式提供但失败或哈希过期时为 `partial`。实际 SVG 的 expected-old、原子回滚和非目标保留始终有效。
-
-## 状态含义
-
-- `success`：技术产物、结构、核心导出、case_id 和 output_contract 完整；不表示科学正确、来源全部核验、已视觉复核或 SBGN 合规。
-- `partial`：有部分产物，但存在结构、核心导出、契约或显式复核缺口。
-- `failed`：输入/流水线失败或回滚后没有 SVG；仍尽量写完整结果骨架。
-- `unjudgeable`：模型明确认定材料不足以形成可辩护图稿并给出理由。
-
-核心导出 `pass` 与深度 `inspection_complete` 分开。缺少 Poppler/Pillow 等可选工具会如实降低检查级别，不写成完整检查，也不把仅有工具缺失误报为图稿不存在。
-
-## 合成回归与基线比较
-
-```bash
-python3 tests/test_pathway_workbench.py
-```
-
-覆盖：
-
-1. text/CSV/JSON/PDF 来源定位、指针、哈希和观察值导入；
-2. 新生成图 SVG/PNG/PDF/DOT、完整契约和真实导出检查；
-3. AF 别名、语义类型、非 SBGN 合规声明和动态图例；
-4. 四种 rankdir、边方向、路由、对比度和 SVG 可访问性；
-5. v3 JSON-spec API/CLI 编辑；
-6. 实际 SVG 文本/样式编辑、非目标保留和再导出；
-7. expected-old 失败后的原子回滚；
-8. advisory 普通交付、strict 来源失败和编辑警告；
-9. 可选、有效及过期视觉复核；
-10. 混合单位、单值色标和动态图例；
-11. 非法输入的诚实失败结果。
-
-另用同一临时合成输入直接加载恢复后的 v3、备份 v4 和当前 v5：该输入故意含空 legend 和未注册来源标签，v3 与 v4 均为 `partial/validation_pass=false`，v5 为 `success/validation_pass=true`，同时明确 `missing=1` 和 `visual_review=not_provided`。这证明门槛和交付行为变化，不是正式案例或提分证据。实际比较摘要保存在上级工作目录 `synthetic-version-comparison.json`。
-
-## 限制
-
-- 密集通路仍可能需要显式坐标或拆图；正交连接不保证全局无交叉。
-- 保留式 SVG 编辑不支持隐式复杂增删、嵌套文本猜测或路径化文字转文本。
-- PDF 可提取文字、SVG 可编辑文字和 PDF 全部可编辑性不是同一件事；报告不会混称。
-- 来源匹配只证明锚点位于指定材料范围，不证明模型选对了实体或边。
-- 可访问性改进不是完整 WCAG 认证，语义声明不是 SBGN 合规验证。
-- 本地合成回归不构成平台成绩。正式效果只能由重新评测确定；本次未重新提交。
+- 模型负责科学阅读、命名归一、关系方向和区室判断；结构校验不等于生物学证明。
+- 密集分支和复杂复合物仍可需要显式 `rank/x/y` 或拆图；最终必须查看 PNG/PDF。
+- 数据导入不重算统计显著性，也不推断缺失值。
+- `success` 表示给定规格通过结构与导出检查，不表示平台科学评审必然满分。
+- 交付前检查 `result.json` 的 `case_id`、全部契约字段、状态、来源、不确定性、变更记录，以及 SVG/PNG/PDF、spec、mapping、validate 和 render report 是否齐备。
